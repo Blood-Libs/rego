@@ -1,0 +1,2162 @@
+/// OPA Rego standard built-in function library (80+ built-ins) and operator evaluation.
+/// 100% pure Blood (`caps: []`, `0 unsafe`), freestanding `wasm32-unknown-unknown` compatible.
+namespace rego
+
+/// Maximum number of elements allowed in `numbers.range` / `numbers.range_step`.
+priv const MAX_RANGE_LEN: u64 = 1000000u64
+
+// --- Arithmetic & Binary Operator Evaluation ---
+
+pub fn eval_unary_minus(v: Value) -> Value {
+    match v {
+        .Int(i) => {
+            let neg: Option<i64> = try { .Some(i.checked_neg()?) } catch { std.Overflow { .. } => .None }
+            if neg is .Some(n) { Value.Int(n) } else { Value.Float(-(i.to_f64())) }
+        },
+        .Float(f) => Value.Float(-f),
+        _ => Value.Undefined,
+    }
+}
+
+priv fn arith_add(a: Value, b: Value) -> Value {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: Option<i64> = try { .Some(x.checked_add(y)?) } catch { std.Overflow { .. } => .None }
+            if r is .Some(v) { Value.Int(v) } else { value_from_f64(x.to_f64() + y.to_f64()) }
+        },
+        (.Int(x), .Float(y)) => value_from_f64(x.to_f64() + y),
+        (.Float(x), .Int(y)) => value_from_f64(x + y.to_f64()),
+        (.Float(x), .Float(y)) => value_from_f64(x + y),
+        _ => Value.Undefined,
+    }
+}
+
+priv fn arith_sub(a: Value, b: Value) -> Value {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: Option<i64> = try { .Some(x.checked_sub(y)?) } catch { std.Overflow { .. } => .None }
+            if r is .Some(v) { Value.Int(v) } else { value_from_f64(x.to_f64() - y.to_f64()) }
+        },
+        (.Int(x), .Float(y)) => value_from_f64(x.to_f64() - y),
+        (.Float(x), .Int(y)) => value_from_f64(x - y.to_f64()),
+        (.Float(x), .Float(y)) => value_from_f64(x - y),
+        (.Set(_), .Set(_)) => set_difference(a, b) ?? Value.Undefined,
+        _ => Value.Undefined,
+    }
+}
+
+priv fn arith_mul(a: Value, b: Value) -> Value {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            let r: Option<i64> = try { .Some(x.checked_mul(y)?) } catch { std.Overflow { .. } => .None }
+            if r is .Some(v) { Value.Int(v) } else { value_from_f64(x.to_f64() * y.to_f64()) }
+        },
+        (.Int(x), .Float(y)) => value_from_f64(x.to_f64() * y),
+        (.Float(x), .Int(y)) => value_from_f64(x * y.to_f64()),
+        (.Float(x), .Float(y)) => value_from_f64(x * y),
+        _ => Value.Undefined,
+    }
+}
+
+priv fn arith_div(a: Value, b: Value) -> Value {
+    match (a, b) {
+        (.Int(x), .Int(y)) => {
+            if y == 0i64 { return Value.Undefined }
+            if x == std.i64.MIN && y == -1i64 {
+                return value_from_f64(x.to_f64() / y.to_f64())
+            }
+            if x % y == 0i64 {
+                Value.Int(x / y)
+            } else {
+                value_from_f64(x.to_f64() / y.to_f64())
+            }
+        },
+        (.Int(x), .Float(y)) => {
+            if y == 0.0 { return Value.Undefined }
+            value_from_f64(x.to_f64() / y)
+        },
+        (.Float(x), .Int(y)) => {
+            if y == 0i64 { return Value.Undefined }
+            value_from_f64(x / y.to_f64())
+        },
+        (.Float(x), .Float(y)) => {
+            if y == 0.0 { return Value.Undefined }
+            value_from_f64(x / y)
+        },
+        _ => Value.Undefined,
+    }
+}
+
+priv fn arith_mod(a: Value, b: Value) -> Value {
+    let ai_opt: Option<i64> = a.as_i64()
+    let bi_opt: Option<i64> = b.as_i64()
+    match (ai_opt, bi_opt) {
+        (.Some(x), .Some(y)) => {
+            if y == 0i64 { return Value.Undefined }
+            if x == std.i64.MIN && y == -1i64 { return Value.Int(0i64) }
+            Value.Int(x % y)
+        },
+        _ => Value.Undefined,
+    }
+}
+
+/// Evaluates a Rego binary operator (`==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `&`, `|`).
+pub fn eval_binary_op(op: BinOp, a: Value, b: Value) -> Value {
+    if a.is_undefined() || b.is_undefined() {
+        return Value.Undefined
+    }
+    match op {
+        .Eq => Value.Bool(value_cmp(a, b) is .Equal),
+        .Neq => Value.Bool(!(value_cmp(a, b) is .Equal)),
+        .Lt => Value.Bool(value_cmp(a, b) is .Less),
+        .Le => Value.Bool(!(value_cmp(a, b) is .Greater)),
+        .Gt => Value.Bool(value_cmp(a, b) is .Greater),
+        .Ge => Value.Bool(!(value_cmp(a, b) is .Less)),
+        .Add => arith_add(a, b),
+        .Sub => arith_sub(a, b),
+        .Mul => arith_mul(a, b),
+        .Div => arith_div(a, b),
+        .Mod => arith_mod(a, b),
+        .BitAnd => set_intersection(a, b) ?? Value.Undefined,
+        .BitOr => set_union(a, b) ?? Value.Undefined,
+    }
+}
+
+// --- Built-in helpers: Strings & Unicode ---
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    for _ in s.chars() {
+        count += 1u64
+    }
+    count
+}
+
+priv fn str_to_lower(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    for ch in s.chars() {
+        std.text.push_char(mut out, std.text.lower_char(ch))
+    }
+    out
+}
+
+priv fn str_to_upper(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len())
+    for ch in s.chars() {
+        std.text.push_char(mut out, std.text.upper_char(ch))
+    }
+    out
+}
+
+priv fn str_contains_scalar(cutset: str, target: u32) -> bool {
+    for ch in cutset.chars() {
+        let cu: u32 = ch
+        if cu == target { return true }
+    }
+    false
+}
+
+priv fn str_trim_left(s: str, cutset: str) -> str {
+    let pos: u64 = 0u64
+    let n: u64 = s.len()
+    while pos < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, pos)
+        let cu: u32 = dec.c
+        if str_contains_scalar(cutset, cu) {
+            pos += dec.len
+        } else {
+            break
+        }
+    }
+    s[pos..n].clone()
+}
+
+priv fn str_trim_right(s: str, cutset: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 {
+        let prev: u64 = std.text.char_start_before(s, end)
+        let sc: u32 = std.text.scalar_at(s, prev)
+        if str_contains_scalar(cutset, sc) {
+            end = prev
+        } else {
+            break
+        }
+    }
+    s[0u64..end].clone()
+}
+
+priv fn str_trim_space(s: str) -> str {
+    let start: u64 = 0u64
+    let n: u64 = s.len()
+    while start < n {
+        let dec: std.text.Decoded = std.text.decode_char(s, start)
+        if std.text.is_whitespace(dec.c) {
+            start += dec.len
+        } else {
+            break
+        }
+    }
+    let end: u64 = n
+    while end > start {
+        let prev: u64 = std.text.char_start_before(s, end)
+        let dec: std.text.Decoded = std.text.decode_char(s, prev)
+        if std.text.is_whitespace(dec.c) {
+            end = prev
+        } else {
+            break
+        }
+    }
+    s[start..end].clone()
+}
+
+priv fn str_substring_runes(s: str, start_i: i64, len_i: i64) -> Value {
+    if start_i < 0i64 {
+        return Value.Undefined
+    }
+    let start_u: u64 = start_i.to_u64()
+    let pos: u64 = 0u64
+    let n: u64 = s.len()
+    let rune_idx: u64 = 0u64
+    while pos < n && rune_idx < start_u {
+        let dec: std.text.Decoded = std.text.decode_char(s, pos)
+        pos += dec.len
+        rune_idx += 1u64
+    }
+    if pos >= n {
+        return Value.String("")
+    }
+    if len_i < 0i64 {
+        return Value.String(s[pos..n].clone())
+    }
+    let take_u: u64 = len_i.to_u64()
+    let end: u64 = pos
+    let taken: u64 = 0u64
+    while end < n && taken < take_u {
+        let dec: std.text.Decoded = std.text.decode_char(s, end)
+        end += dec.len
+        taken += 1u64
+    }
+    Value.String(s[pos..end].clone())
+}
+
+priv fn byte_offset_to_rune_index(s: str, byte_off: u64) -> u64 {
+    let pos: u64 = 0u64
+    let runes: u64 = 0u64
+    while pos < byte_off && pos < s.len() {
+        let dec: std.text.Decoded = std.text.decode_char(s, pos)
+        pos += dec.len
+        runes += 1u64
+    }
+    runes
+}
+
+priv fn str_indexof(s: str, needle: str) -> i64 {
+    if needle.is_empty() {
+        return 0i64
+    }
+    let found: Option<u64> = try { .Some(s.find(needle)?) } catch { NotFound {} => .None }
+    match found {
+        .Some(off) => byte_offset_to_rune_index(s, off).to_i64(),
+        .None => -1i64,
+    }
+}
+
+priv fn str_indexof_n(s: str, needle: str) -> Value {
+    let out: Vec<Value> = Vec.new()
+    if needle.is_empty() {
+        let cnt: u64 = utf8_char_count(s)
+        for i in 0u64..=cnt {
+            out.push(Value.Int(i.to_i64()))
+        }
+        return Value.Array(move out)
+    }
+    let from: u64 = 0u64
+    let n: u64 = s.len()
+    while from <= n {
+        let found: Option<u64> = try { .Some(s.find_from(needle, from)?) } catch { NotFound {} => .None }
+        if found is .Some(off) {
+            out.push(Value.Int(byte_offset_to_rune_index(s, off).to_i64()))
+            from = off + needle.len()
+        } else {
+            break
+        }
+    }
+    Value.Array(move out)
+}
+
+priv fn str_reverse_runes(s: str) -> str {
+    let scalars: Vec<u32> = Vec.new()
+    for ch in s.chars() {
+        let cu: u32 = ch
+        scalars.push(cu)
+    }
+    let out: str = std.text.with_capacity(s.len())
+    let i: u64 = scalars.len()
+    while i > 0u64 {
+        i -= 1u64
+        std.text.push_scalar(mut out, scalars[i])
+    }
+    out
+}
+
+priv fn format_u64_radix(val: u64, base: u64, upper: bool) -> str {
+    if val == 0u64 {
+        return "0"
+    }
+    let digits: Vec<u8> = Vec.with_capacity(64u64)
+    let v: u64 = val
+    let case_mode: std.enc.Case = if upper { std.enc.Case.Upper } else { std.enc.Case.Lower }
+    while v > 0u64 {
+        let rem: u64 = v % base
+        digits.push(std.enc.hex_digit_in(rem, case_mode))
+        v = v / base
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(digits.len())
+    let i: u64 = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+    out.to_str() catch { std.Malformed {} => "0" }
+}
+
+priv fn format_i64_radix(val: i64, base: u64, upper: bool) -> str {
+    if val >= 0i64 {
+        format_u64_radix(val.to_u64(), base, upper)
+    } else {
+        let mag: u64 = if val == std.i64.MIN {
+            9223372036854775808u64
+        } else {
+            (-val).to_u64()
+        }
+        let body: str = format_u64_radix(mag, base, upper)
+        "-${body}"
+    }
+}
+
+priv fn format_value_v(v: Value) -> str {
+    match v {
+        .Undefined => "<undefined>",
+        .Null => "<null>",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(i) => "$i",
+        .Float(f) => "$f",
+        .String(s) => s.clone(),
+        .Array(xs) => {
+            let out: str = "["
+            for i in 0u64..xs.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(format_value_v(xs[i]))
+            }
+            out.push("]")
+            out
+        },
+        .Set(xs) => {
+            let out: str = "{"
+            for i in 0u64..xs.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(format_value_v(xs[i]))
+            }
+            out.push("}")
+            out
+        },
+        .Object(entries) => {
+            let out: str = "{"
+            for i in 0u64..entries.len() {
+                if i > 0u64 { out.push(", ") }
+                out.push(entries[i].0.to_json())
+                out.push(": ")
+                out.push(format_value_v(entries[i].1))
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+priv fn pad_formatted(mut out: std.bytes.Bytes, text: str, width: u64, left_align: bool, zero_pad: bool) {
+    let char_len: u64 = utf8_char_count(text)
+    if width <= char_len {
+        out.push_str(text)
+        return
+    }
+    let pad: u64 = width - char_len
+    let pad_byte: u8 = if zero_pad && !left_align { '0' } else { ' ' }
+    if left_align {
+        out.push_str(text)
+        for _ in 0u64..pad { out.push_byte(' ') }
+    } else if zero_pad && text.len() > 0u64 && (text.byte(0u64) == '-' || text.byte(0u64) == '+') {
+        out.push_byte(text.byte(0u64))
+        for _ in 0u64..pad { out.push_byte('0') }
+        out.push_str(text[1u64..text.len()])
+    } else {
+        for _ in 0u64..pad { out.push_byte(pad_byte) }
+        out.push_str(text)
+    }
+}
+
+priv fn format_float_precision(f: f64, prec: u64) -> str {
+    if !f.is_finite() {
+        return "$f"
+    }
+    let neg: bool = f < 0.0
+    let af: f64 = if neg { -f } else { f }
+    let p: u64 = if prec > 12u64 { 12u64 } else { prec }
+    if p == 0u64 {
+        let r: f64 = af.round()
+        let ri: i64 = r.to_i64()
+        return if neg { "-$ri" } else { "$ri" }
+    }
+    let scale: f64 = 1.0
+    for _ in 0u64..p { scale = scale * 10.0 }
+    let scaled: f64 = (af * scale).round()
+    let whole: f64 = (scaled / scale).floor()
+    let frac: f64 = (scaled - whole * scale).round()
+    let wi: u64 = whole.to_u64()
+    let fi: u64 = frac.to_u64()
+    let frac_str: str = "$fi"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    if neg { out.push_byte('-') }
+    out.push_u64(wi)
+    out.push_byte('.')
+    if frac_str.len() < p {
+        for _ in 0u64..(p - frac_str.len()) { out.push_byte('0') }
+    }
+    out.push_str(frac_str)
+    out.to_str() catch { std.Malformed {} => "$f" }
+}
+
+/// OPA/Go-compatible `sprintf(fmt, array)`.
+priv fn builtin_sprintf(fmt: str, values: [Value]) -> Value {
+    let bs: [u8] = fmt
+    let n: u64 = bs.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    let arg_idx: u64 = 0u64
+
+    while i < n {
+        if bs[i] != '%' {
+            out.push_byte(bs[i])
+            i += 1u64
+            continue
+        }
+        i += 1u64
+        if i >= n {
+            out.push_byte('%')
+            break
+        }
+        if bs[i] == '%' {
+            out.push_byte('%')
+            i += 1u64
+            continue
+        }
+        // Parse flags: `-`, `+`, `0`, `#`, ` `
+        let left_align: bool = false
+        let zero_pad: bool = false
+        let plus_sign: bool = false
+        while i < n {
+            let fb: u8 = bs[i]
+            if fb == '-' { left_align = true; i += 1u64 }
+            else if fb == '0' { zero_pad = true; i += 1u64 }
+            else if fb == '+' { plus_sign = true; i += 1u64 }
+            else if fb == '#' || fb == ' ' { i += 1u64 }
+            else { break }
+        }
+        // Parse optional width
+        let width: u64 = 0u64
+        while i < n && bs[i] >= '0' && bs[i] <= '9' {
+            let d: u64 = (bs[i] - '0').to_u64()
+            if width < 10000u64 {
+                width = width * 10u64 + d
+            }
+            i += 1u64
+        }
+        // Parse optional precision `.N`
+        let has_prec: bool = false
+        let prec: u64 = 0u64
+        if i < n && bs[i] == '.' {
+            has_prec = true
+            i += 1u64
+            while i < n && bs[i] >= '0' && bs[i] <= '9' {
+                let d: u64 = (bs[i] - '0').to_u64()
+                if prec < 100u64 {
+                    prec = prec * 10u64 + d
+                }
+                i += 1u64
+            }
+        }
+        if i >= n { break }
+        let verb: u8 = bs[i]
+        i += 1u64
+        if arg_idx >= values.len {
+            return Value.Undefined
+        }
+        let val: Value = values[arg_idx].clone()
+        arg_idx += 1u64
+
+        let piece: str = if verb == 's' {
+            match val {
+                .String(s) => s.clone(),
+                other => format_value_v(other),
+            }
+        } else if verb == 'v' {
+            format_value_v(val)
+        } else if verb == 'q' {
+            val.to_json()
+        } else if verb == 'T' {
+            val.type_name()
+        } else if verb == 't' {
+            match val {
+                .Bool(b) => if b { "true" } else { "false" },
+                _ => return Value.Undefined,
+            }
+        } else if verb == 'd' {
+            if val.as_i64() is .Some(iv) {
+                if plus_sign && iv >= 0i64 { "+$iv" } else { "$iv" }
+            } else {
+                return Value.Undefined
+            }
+        } else if verb == 'b' {
+            if val.as_i64() is .Some(iv) {
+                format_i64_radix(iv, 2u64, false)
+            } else {
+                return Value.Undefined
+            }
+        } else if verb == 'o' {
+            if val.as_i64() is .Some(iv) {
+                format_i64_radix(iv, 8u64, false)
+            } else {
+                return Value.Undefined
+            }
+        } else if verb == 'x' {
+            match val {
+                .Int(iv) => format_i64_radix(iv, 16u64, false),
+                .Float(fv) => {
+                    if float_to_exact_i64(fv) is .Some(iv) {
+                        format_i64_radix(iv, 16u64, false)
+                    } else {
+                        return Value.Undefined
+                    }
+                },
+                .String(s) => {
+                    let sb: [u8] = s
+                    std.enc.hex_str(sb)
+                },
+                _ => return Value.Undefined,
+            }
+        } else if verb == 'X' {
+            match val {
+                .Int(iv) => format_i64_radix(iv, 16u64, true),
+                .Float(fv) => {
+                    if float_to_exact_i64(fv) is .Some(iv) {
+                        format_i64_radix(iv, 16u64, true)
+                    } else {
+                        return Value.Undefined
+                    }
+                },
+                .String(s) => {
+                    let sb: [u8] = s
+                    std.enc.hex_str_in(sb, std.enc.Case.Upper)
+                },
+                _ => return Value.Undefined,
+            }
+        } else if verb == 'f' || verb == 'F' {
+            if val.as_f64() is .Some(fv) {
+                let p: u64 = if has_prec { prec } else { 6u64 }
+                let s: str = format_float_precision(fv, p)
+                if plus_sign && fv >= 0.0 { "+$s" } else { move s }
+            } else {
+                return Value.Undefined
+            }
+        } else if verb == 'g' || verb == 'G' || verb == 'e' || verb == 'E' {
+            if val.as_f64() is .Some(fv) {
+                if has_prec {
+                    format_float_precision(fv, prec)
+                } else {
+                    "$fv"
+                }
+            } else {
+                return Value.Undefined
+            }
+        } else {
+            return Value.Undefined
+        }
+        pad_formatted(mut out, piece, width, left_align, zero_pad)
+    }
+
+    let res: str = out.to_str() catch { std.Malformed {} => return Value.Undefined }
+    Value.String(move res)
+}
+
+// --- Built-in helpers: Objects ---
+
+priv fn object_get_path(obj: Value, path: [Value], default_val: Value) -> Value {
+    let cur: Value = obj.clone()
+    for i in 0u64..path.len {
+        match cur {
+            .Object(_) => {
+                if cur.object_get(path[i]) is .Some(next) {
+                    cur = move next
+                } else {
+                    return default_val.clone()
+                }
+            },
+            .Array(xs) => {
+                if path[i].as_i64() is .Some(idx) {
+                    if idx >= 0i64 && idx.to_u64() < xs.len() {
+                        cur = xs[idx.to_u64()].clone()
+                    } else {
+                        return default_val.clone()
+                    }
+                } else {
+                    return default_val.clone()
+                }
+            },
+            _ => return default_val.clone(),
+        }
+    }
+    cur
+}
+
+priv fn object_union_rec(a: Value, b: Value) -> Value {
+    match (a, b) {
+        (.Object(ae), .Object(be)) => {
+            let res: Value = Value.Object(ae.clone())
+            for i in 0u64..be.len() {
+                let k: Value = be[i].0.clone()
+                let bv: Value = be[i].1.clone()
+                if res.object_get(k) is .Some(av) {
+                    if (av is .Object(_)) && (bv is .Object(_)) {
+                        let merged: Value = object_union_rec(av, bv)
+                        res.object_insert(move k, move merged)
+                    } else {
+                        res.object_insert(move k, move bv)
+                    }
+                } else {
+                    res.object_insert(move k, move bv)
+                }
+            }
+            res
+        },
+        _ => b.clone(),
+    }
+}
+
+priv fn object_filter_rec(obj: Value, keys_val: Value) -> Value {
+    match obj {
+        .Object(entries) => {
+            match keys_val {
+                .Array(ks) => {
+                    let out: Vec<(Value, Value)> = Vec.new()
+                    for i in 0u64..entries.len() {
+                        let keep: bool = for j in 0u64..ks.len() {
+                            if value_cmp(entries[i].0, ks[j]) is .Equal {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if keep {
+                            out.push((entries[i].0.clone(), entries[i].1.clone()))
+                        }
+                    }
+                    Value.Object(move out)
+                },
+                .Set(_) => {
+                    let out: Vec<(Value, Value)> = Vec.new()
+                    for i in 0u64..entries.len() {
+                        if keys_val.set_contains(entries[i].0) {
+                            out.push((entries[i].0.clone(), entries[i].1.clone()))
+                        }
+                    }
+                    Value.Object(move out)
+                },
+                .Object(_) => {
+                    let out: Vec<(Value, Value)> = Vec.new()
+                    for i in 0u64..entries.len() {
+                        if keys_val.object_get(entries[i].0) is .Some(sub_filter) {
+                            if (entries[i].1 is .Object(_)) && (sub_filter is .Object(_)) {
+                                // Empty object filter keeps the entire sub-object in OPA!
+                                let is_empty_filter: bool = match sub_filter {
+                                    .Object(fe) => fe.is_empty(),
+                                    _ => false,
+                                }
+                                if is_empty_filter {
+                                    out.push((entries[i].0.clone(), entries[i].1.clone()))
+                                } else {
+                                    let sub_res: Value = object_filter_rec(entries[i].1, sub_filter)
+                                    out.push((entries[i].0.clone(), move sub_res))
+                                }
+                            } else {
+                                out.push((entries[i].0.clone(), entries[i].1.clone()))
+                            }
+                        }
+                    }
+                    Value.Object(move out)
+                },
+                _ => Value.Undefined,
+            }
+        },
+        _ => Value.Undefined,
+    }
+}
+
+priv fn object_subset_rec(sup: Value, sub: Value) -> Value {
+    match (sup, sub) {
+        (.Object(_), .Object(sub_entries)) => {
+            for i in 0u64..sub_entries.len() {
+                if sup.object_get(sub_entries[i].0) is .Some(sup_val) {
+                    let ok: Value = object_subset_rec(sup_val, sub_entries[i].1)
+                    if !(ok is .Bool(true)) {
+                        return Value.Bool(false)
+                    }
+                } else {
+                    return Value.Bool(false)
+                }
+            }
+            Value.Bool(true)
+        },
+        (.Set(_), .Set(sub_items)) => {
+            for i in 0u64..sub_items.len() {
+                if !sup.set_contains(sub_items[i]) {
+                    return Value.Bool(false)
+                }
+            }
+            Value.Bool(true)
+        },
+        (.Set(_), .Array(sub_items)) => {
+            for i in 0u64..sub_items.len() {
+                if !sup.set_contains(sub_items[i]) {
+                    return Value.Bool(false)
+                }
+            }
+            Value.Bool(true)
+        },
+        (.Array(sup_items), .Array(sub_items)) => {
+            // Contiguous subsequence check per OPA `object.subset`
+            if sub_items.is_empty() { return Value.Bool(true) }
+            if sub_items.len() > sup_items.len() { return Value.Bool(false) }
+            let limit: u64 = sup_items.len() - sub_items.len()
+            for start in 0u64..=limit {
+                let all_ok: bool = for j in 0u64..sub_items.len() {
+                    if !(value_cmp(sup_items[start + j], sub_items[j]) is .Equal) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if all_ok { return Value.Bool(true) }
+            }
+            Value.Bool(false)
+        },
+        (.Array(sup_items), .Set(sub_items)) => {
+            for i in 0u64..sub_items.len() {
+                let found: bool = for j in 0u64..sup_items.len() {
+                    if value_cmp(sup_items[j], sub_items[i]) is .Equal {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found { return Value.Bool(false) }
+            }
+            Value.Bool(true)
+        },
+        (a, b) => Value.Bool(value_cmp(a, b) is .Equal),
+    }
+}
+
+// --- Built-in helpers: Pure IPv4 & IPv6 CIDR ---
+
+@derive(Copy, Eq)
+priv enum IpNet {
+    V4 { addr: u32, prefix: u8 },
+    V6 { hi: u64, lo: u64, prefix: u8 },
+}
+
+priv fn parse_ipv4_addr(s: str) -> Option<u32> {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    if n < 7u64 || n > 15u64 { return .None }
+    let acc: u32 = 0u32
+    let part: u64 = 0u64
+    let i: u64 = 0u64
+    while part < 4u64 {
+        if i >= n { return .None }
+        let start: u64 = i
+        let octet: u32 = 0u32
+        while i < n && bs[i] >= '0' && bs[i] <= '9' {
+            let d: u32 = (bs[i] - '0').to_u32()
+            octet = octet * 10u32 + d
+            if octet > 255u32 { return .None }
+            i += 1u64
+        }
+        let len: u64 = i - start
+        if len == 0u64 || (len > 1u64 && bs[start] == '0') { return .None }
+        acc = (acc << 8u32) | octet
+        if part < 3u64 {
+            if i >= n || bs[i] != '.' { return .None }
+            i += 1u64
+        }
+        part += 1u64
+    }
+    if i != n { return .None }
+    .Some(acc)
+}
+
+priv fn parse_ipv6_group(bs: [u8], mut i: u64) -> Option<u16> {
+    let start: u64 = i
+    let val: u32 = 0u32
+    while i < bs.len {
+        let nib: u8 = std.enc.HEX_VALUES[bs[i].to_u64()]
+        if nib >= 16u8 { break }
+        val = (val << 4u32) | nib.to_u32()
+        i += 1u64
+        if i - start > 4u64 { return .None }
+    }
+    if i == start { return .None }
+    .Some(val.to_u16())
+}
+
+priv fn parse_ipv6_addr(s: str) -> Option<(u64, u64)> {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    if n < 2u64 { return .None }
+
+    let head: Vec<u16> = Vec.with_capacity(8u64)
+    let tail: Vec<u16> = Vec.with_capacity(8u64)
+    let seen_double: bool = false
+    let i: u64 = 0u64
+
+    if bs[0] == ':' {
+        if n < 2u64 || bs[1] != ':' { return .None }
+        seen_double = true
+        i = 2u64
+    }
+
+    while i < n {
+        // Check for embedded IPv4 suffix (e.g. `::ffff:192.0.2.1`)
+        let rest: view str = s[i..n]
+        if rest.contains(".") && !rest.contains(":") {
+            if parse_ipv4_addr(rest.clone()) is .Some(v4) {
+                let g1: u16 = (v4 >> 16u32).to_u16()
+                let g2: u16 = (v4 & 0xFFFFu32).to_u16()
+                if seen_double {
+                    tail.push(g1); tail.push(g2)
+                } else {
+                    head.push(g1); head.push(g2)
+                }
+                i = n
+                break
+            } else {
+                return .None
+            }
+        }
+
+        if parse_ipv6_group(bs, mut i) is .Some(g) {
+            if seen_double { tail.push(g) } else { head.push(g) }
+        } else {
+            return .None
+        }
+
+        if i == n { break }
+        if bs[i] != ':' { return .None }
+        i += 1u64
+        if i == n { return .None }
+        if bs[i] == ':' {
+            if seen_double { return .None }
+            seen_double = true
+            i += 1u64
+            if i == n { break }
+        }
+    }
+
+    let total: u64 = head.len() + tail.len()
+    if seen_double {
+        if total >= 8u64 { return .None }
+    } else {
+        if total != 8u64 { return .None }
+    }
+
+    let groups: [u16; 8] = [0u16; 8]
+    for idx in 0u64..head.len() {
+        groups[idx] = head[idx]
+    }
+    let tail_start: u64 = 8u64 - tail.len()
+    for idx in 0u64..tail.len() {
+        groups[tail_start + idx] = tail[idx]
+    }
+    let hi: u64 = (groups[0].to_u64() << 48u64)
+        | (groups[1].to_u64() << 32u64)
+        | (groups[2].to_u64() << 16u64)
+        | groups[3].to_u64()
+    let lo: u64 = (groups[4].to_u64() << 48u64)
+        | (groups[5].to_u64() << 32u64)
+        | (groups[6].to_u64() << 16u64)
+        | groups[7].to_u64()
+    .Some((hi, lo))
+}
+
+priv fn parse_cidr_prefix(s: str, max_bits: u8) -> Option<u8> {
+    let bs: [u8] = s
+    if bs.len == 0u64 || bs.len > 3u64 { return .None }
+    if bs.len > 1u64 && bs[0] == '0' { return .None }
+    let val: u32 = 0u32
+    for i in 0u64..bs.len {
+        if bs[i] < '0' || bs[i] > '9' { return .None }
+        val = val * 10u32 + (bs[i] - '0').to_u32()
+    }
+    if val > max_bits.to_u32() { return .None }
+    .Some(val.to_u8())
+}
+
+priv fn parse_ip_or_cidr(s: str, require_cidr: bool) -> Option<IpNet> {
+    let slash_opt: Option<u64> = try { .Some(s.find("/")?) } catch { NotFound {} => .None }
+    match slash_opt {
+        .Some(pos) => {
+            let host: str = s[0u64..pos].clone()
+            let mask_s: str = s[(pos + 1u64)..s.len()].clone()
+            if parse_ipv4_addr(host) is .Some(v4) {
+                if parse_cidr_prefix(mask_s, 32u8) is .Some(p) {
+                    return .Some(IpNet.V4 { addr: v4, prefix: p })
+                }
+                return .None
+            }
+            if parse_ipv6_addr(host) is .Some(v6) {
+                if parse_cidr_prefix(mask_s, 128u8) is .Some(p) {
+                    return .Some(IpNet.V6 { hi: v6.0, lo: v6.1, prefix: p })
+                }
+                return .None
+            }
+            .None
+        },
+        .None => {
+            if require_cidr { return .None }
+            if parse_ipv4_addr(s) is .Some(v4) {
+                return .Some(IpNet.V4 { addr: v4, prefix: 32u8 })
+            }
+            if parse_ipv6_addr(s) is .Some(v6) {
+                return .Some(IpNet.V6 { hi: v6.0, lo: v6.1, prefix: 128u8 })
+            }
+            .None
+        },
+    }
+}
+
+priv fn mask_v4(addr: u32, prefix: u8) -> u32 {
+    if prefix == 0u8 { 0u32 }
+    else if prefix >= 32u8 { addr }
+    else { addr & (0xFFFF_FFFFu32 << (32u8 - prefix).to_u32()) }
+}
+
+priv fn mask_v6(hi: u64, lo: u64, prefix: u8) -> (u64, u64) {
+    if prefix == 0u8 {
+        (0u64, 0u64)
+    } else if prefix < 64u8 {
+        (hi & (0xFFFF_FFFF_FFFF_FFFFu64 << (64u8 - prefix).to_u64()), 0u64)
+    } else if prefix == 64u8 {
+        (hi, 0u64)
+    } else if prefix < 128u8 {
+        (hi, lo & (0xFFFF_FFFF_FFFF_FFFFu64 << (128u8 - prefix).to_u64()))
+    } else {
+        (hi, lo)
+    }
+}
+
+priv fn ipnet_contains(outer: IpNet, inner: IpNet) -> bool {
+    match (outer, inner) {
+        (.V4 { addr: a1, prefix: p1 }, .V4 { addr: a2, prefix: p2 }) => {
+            p1 <= p2 && mask_v4(a1, p1) == mask_v4(a2, p1)
+        },
+        (.V6 { hi: h1, lo: l1, prefix: p1 }, .V6 { hi: h2, lo: l2, prefix: p2 }) => {
+            if p1 > p2 { return false }
+            let m1: (u64, u64) = mask_v6(h1, l1, p1)
+            let m2: (u64, u64) = mask_v6(h2, l2, p1)
+            m1.0 == m2.0 && m1.1 == m2.1
+        },
+        _ => false,
+    }
+}
+
+priv fn ipnet_intersects(a: IpNet, b: IpNet) -> bool {
+    match (a, b) {
+        (.V4 { addr: a1, prefix: p1 }, .V4 { addr: a2, prefix: p2 }) => {
+            let mp: u8 = if p1 < p2 { p1 } else { p2 }
+            mask_v4(a1, mp) == mask_v4(a2, mp)
+        },
+        (.V6 { hi: h1, lo: l1, prefix: p1 }, .V6 { hi: h2, lo: l2, prefix: p2 }) => {
+            let mp: u8 = if p1 < p2 { p1 } else { p2 }
+            let m1: (u64, u64) = mask_v6(h1, l1, mp)
+            let m2: (u64, u64) = mask_v6(h2, l2, mp)
+            m1.0 == m2.0 && m1.1 == m2.1
+        },
+        _ => false,
+    }
+}
+
+// --- Built-in helper: SemVer compare (`semver.compare`) ---
+
+priv struct SemVer {
+    priv major: u64,
+    priv minor: u64,
+    priv patch: u64,
+    priv pre: str,
+}
+
+priv fn parse_semver(s: str) -> Option<SemVer> {
+    // Strip optional `+build`
+    let plus_pos: Option<u64> = try { .Some(s.find("+")?) } catch { NotFound {} => .None }
+    let core: view str = match plus_pos {
+        .Some(pos) => s[0u64..pos],
+        .None => s[0u64..s.len()],
+    }
+    let pre: str = ""
+    let dash_pos: Option<u64> = try { .Some(core.find("-")?) } catch { NotFound {} => .None }
+    let ver_part: view str = match dash_pos {
+        .Some(pos) => {
+            pre = core[(pos + 1u64)..core.len()].clone()
+            core[0u64..pos]
+        },
+        .None => core,
+    }
+    let ver_owned: str = ver_part.to_owned()
+    let parts: Vec<str> = ver_owned.split(".")
+    if parts.len() != 3u64 { return .None }
+    let maj: Option<u64> = try { .Some(std.num.parse_u64(parts[0])?) } catch { std.Malformed {} => .None, std.Overflow {} => .None }
+    let min: Option<u64> = try { .Some(std.num.parse_u64(parts[1])?) } catch { std.Malformed {} => .None, std.Overflow {} => .None }
+    let pat: Option<u64> = try { .Some(std.num.parse_u64(parts[2])?) } catch { std.Malformed {} => .None, std.Overflow {} => .None }
+    match (maj, min, pat) {
+        (.Some(a), .Some(b), .Some(c)) => .Some(SemVer { major: a, minor: b, patch: c, pre: move pre }),
+        _ => .None,
+    }
+}
+
+priv fn compare_semver(a: SemVer, b: SemVer) -> i64 {
+    if a.major != b.major { return if a.major < b.major { -1i64 } else { 1i64 } }
+    if a.minor != b.minor { return if a.minor < b.minor { -1i64 } else { 1i64 } }
+    if a.patch != b.patch { return if a.patch < b.patch { -1i64 } else { 1i64 } }
+    if a.pre.is_empty() && b.pre.is_empty() { return 0i64 }
+    if a.pre.is_empty() { return 1i64 }
+    if b.pre.is_empty() { return -1i64 }
+    match std.text.cmp(a.pre, b.pre) {
+        .Less => -1i64,
+        .Equal => 0i64,
+        .Greater => 1i64,
+    }
+}
+
+// --- Built-in helper: Base64 / URL / Regex ---
+
+priv fn decode_b64_str(s: str, alpha: std.enc.Base64) -> Value {
+    let bs: [u8] = s
+    let raw: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec_with(bs, alpha, std.enc.Base64Mode.Lenient)?)
+    } catch {
+        std.Malformed {} => .None,
+    }
+    if raw is .Some(vec) {
+        let text: Option<str> = try {
+            .Some(std.text.from_utf8_slice(vec.view_of())?)
+        } catch {
+            std.Malformed {} => .None,
+        }
+        if text is .Some(t) { Value.String(move t) } else { Value.Undefined }
+    } else {
+        Value.Undefined
+    }
+}
+
+priv fn compile_rego_regex(pattern: str) -> Option<regex.Matcher> {
+    try {
+        .Some(regex.Matcher.compile(pattern, regex.CompileOptions { budget: regex.BudgetMode.Runtime })?)
+    } catch {
+        regex.Refused { .. } => .None,
+    }
+}
+
+// --- Built-in Registry & Dispatch ---
+
+/// Returns `true` if `name` is a registered OPA built-in function.
+pub fn is_builtin(name: str) -> bool {
+    name == "count" || name == "sum" || name == "product" || name == "max" || name == "min"
+        || name == "sort" || name == "all" || name == "any"
+        || name == "array.concat" || name == "array.slice" || name == "array.reverse"
+        || name == "intersection" || name == "union"
+        || name == "object.get" || name == "object.keys" || name == "object.remove"
+        || name == "object.union" || name == "object.union_n" || name == "object.filter"
+        || name == "object.subset"
+        || name == "concat" || name == "contains" || name == "endswith" || name == "startswith"
+        || name == "lower" || name == "upper" || name == "replace" || name == "split"
+        || name == "sprintf" || name == "substring" || name == "trim" || name == "trim_left"
+        || name == "trim_right" || name == "trim_prefix" || name == "trim_suffix"
+        || name == "trim_space" || name == "indexof" || name == "indexof_n" || name == "format_int"
+        || name == "strings.count" || name == "strings.reverse" || name == "strings.any_prefix_match"
+        || name == "strings.any_suffix_match" || name == "strings.replace_n"
+        || name == "abs" || name == "ceil" || name == "floor" || name == "round"
+        || name == "numbers.range" || name == "numbers.range_step" || name == "to_number"
+        || name == "is_number" || name == "is_string" || name == "is_boolean" || name == "is_array"
+        || name == "is_set" || name == "is_object" || name == "is_null" || name == "type_name"
+        || name == "semver.compare"
+        || name == "json.marshal" || name == "json.unmarshal" || name == "json.is_valid"
+        || name == "base64.encode" || name == "base64.decode" || name == "base64.is_valid"
+        || name == "base64url.encode" || name == "base64url.encode_no_pad" || name == "base64url.decode"
+        || name == "urlquery.encode" || name == "urlquery.decode"
+        || name == "hex.encode" || name == "hex.decode"
+        || name == "regex.match" || name == "regex.is_valid" || name == "regex.split"
+        || name == "net.cidr_contains" || name == "net.cidr_intersects" || name == "net.cidr_is_valid"
+        || name == "crypto.sha256" || name == "crypto.sha1"
+        || name == "plus" || name == "minus" || name == "mul" || name == "div" || name == "rem"
+        || name == "and" || name == "or"
+        || name == "equal" || name == "neq" || name == "lt" || name == "lte" || name == "gt" || name == "gte"
+        || name == "bits.and" || name == "bits.or" || name == "bits.xor"
+        || name == "bits.negate" || name == "bits.lsh" || name == "bits.rsh"
+}
+
+/// Evaluates an OPA built-in function call. Returns `Value.Undefined` on invalid arity/types/domain.
+pub fn eval_builtin(name: str, args: [Value]) -> Value {
+    for i in 0u64..args.len {
+        if args[i].is_undefined() {
+            return Value.Undefined
+        }
+    }
+
+    // --- Aggregates ---
+    if name == "count" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Array(xs) => Value.Int(xs.len().to_i64()),
+            .Set(xs) => Value.Int(xs.len().to_i64()),
+            .Object(xs) => Value.Int(xs.len().to_i64()),
+            .String(s) => Value.Int(utf8_char_count(s).to_i64()),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "sum" {
+        if args.len != 1u64 { return Value.Undefined }
+        return eval_sum_or_prod(args[0], true)
+    }
+    if name == "product" {
+        if args.len != 1u64 { return Value.Undefined }
+        return eval_sum_or_prod(args[0], false)
+    }
+    if name == "max" {
+        if args.len != 1u64 { return Value.Undefined }
+        return eval_min_or_max(args[0], true)
+    }
+    if name == "min" {
+        if args.len != 1u64 { return Value.Undefined }
+        return eval_min_or_max(args[0], false)
+    }
+    if name == "sort" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Array(xs) => {
+                let copy: Vec<Value> = xs.clone()
+                copy.sort()
+                Value.Array(move copy)
+            },
+            .Set(xs) => Value.Array(xs.clone()),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "all" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Array(xs) => {
+                for i in 0u64..xs.len() {
+                    if !(xs[i] is .Bool(true)) { return Value.Bool(false) }
+                }
+                Value.Bool(true)
+            },
+            .Set(xs) => {
+                for i in 0u64..xs.len() {
+                    if !(xs[i] is .Bool(true)) { return Value.Bool(false) }
+                }
+                Value.Bool(true)
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "any" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Array(xs) => {
+                for i in 0u64..xs.len() {
+                    if xs[i] is .Bool(true) { return Value.Bool(true) }
+                }
+                Value.Bool(false)
+            },
+            .Set(xs) => {
+                for i in 0u64..xs.len() {
+                    if xs[i] is .Bool(true) { return Value.Bool(true) }
+                }
+                Value.Bool(false)
+            },
+            _ => Value.Undefined,
+        }
+    }
+
+    // --- Arrays / Sets / Objects ---
+    if name == "array.concat" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.Array(a), .Array(b)) => {
+                let out: Vec<Value> = Vec.with_capacity(a.len() + b.len())
+                for i in 0u64..a.len() { out.push(a[i].clone()) }
+                for i in 0u64..b.len() { out.push(b[i].clone()) }
+                Value.Array(move out)
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "array.slice" {
+        if args.len != 3u64 { return Value.Undefined }
+        match args[0] {
+            .Array(xs) => {
+                let s_opt: Option<i64> = args[1].as_i64()
+                let e_opt: Option<i64> = args[2].as_i64()
+                match (s_opt, e_opt) {
+                    (.Some(si), .Some(ei)) => {
+                        let n: i64 = xs.len().to_i64()
+                        let lo: i64 = if si < 0i64 { 0i64 } else if si > n { n } else { si }
+                        let hi: i64 = if ei < 0i64 { 0i64 } else if ei > n { n } else { ei }
+                        if lo >= hi { return Value.empty_array() }
+                        let out: Vec<Value> = Vec.with_capacity((hi - lo).to_u64())
+                        for idx in lo.to_u64()..hi.to_u64() {
+                            out.push(xs[idx].clone())
+                        }
+                        return Value.Array(move out)
+                    },
+                    _ => return Value.Undefined,
+                }
+            },
+            _ => return Value.Undefined,
+        }
+    }
+    if name == "array.reverse" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Array(xs) => {
+                let out: Vec<Value> = Vec.with_capacity(xs.len())
+                let i: u64 = xs.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    out.push(xs[i].clone())
+                }
+                Value.Array(move out)
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "intersection" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Set(sets) => {
+                if sets.is_empty() { return Value.empty_set() }
+                if !(sets[0] is .Set(_)) { return Value.Undefined }
+                let acc: Value = sets[0].clone()
+                for i in 1u64..sets.len() {
+                    if set_intersection(acc, sets[i]) is .Some(next) {
+                        acc = move next
+                    } else {
+                        return Value.Undefined
+                    }
+                }
+                acc
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "union" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Set(sets) => {
+                let acc: Value = Value.empty_set()
+                for i in 0u64..sets.len() {
+                    if set_union(acc, sets[i]) is .Some(next) {
+                        acc = move next
+                    } else {
+                        return Value.Undefined
+                    }
+                }
+                acc
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "object.get" {
+        if args.len != 3u64 { return Value.Undefined }
+        if !(args[0] is .Object(_)) { return Value.Undefined }
+        return match args[1] {
+            .Array(path) => object_get_path(args[0], path.view_of(), args[2]),
+            other => args[0].object_get(other) ?? args[2].clone(),
+        }
+    }
+    if name == "object.keys" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Object(entries) => {
+                let ks: Vec<Value> = Vec.with_capacity(entries.len())
+                for i in 0u64..entries.len() {
+                    ks.push(entries[i].0.clone())
+                }
+                Value.Set(move ks) // entries are already sorted and deduplicated by key!
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "object.remove" {
+        if args.len != 2u64 { return Value.Undefined }
+        if !(args[0] is .Object(_)) { return Value.Undefined }
+        let res: Value = args[0].clone()
+        match args[1] {
+            .Array(ks) => {
+                for i in 0u64..ks.len() { res.object_remove(ks[i]) }
+                return res
+            },
+            .Set(ks) => {
+                for i in 0u64..ks.len() { res.object_remove(ks[i]) }
+                return res
+            },
+            .Object(entries) => {
+                for i in 0u64..entries.len() { res.object_remove(entries[i].0) }
+                return res
+            },
+            _ => return Value.Undefined,
+        }
+    }
+    if name == "object.union" {
+        if args.len != 2u64 { return Value.Undefined }
+        if !(args[0] is .Object(_)) || !(args[1] is .Object(_)) { return Value.Undefined }
+        return object_union_rec(args[0], args[1])
+    }
+    if name == "object.union_n" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Array(objs) => {
+                let acc: Value = Value.empty_object()
+                for i in 0u64..objs.len() {
+                    if !(objs[i] is .Object(_)) { return Value.Undefined }
+                    acc = object_union_rec(acc, objs[i])
+                }
+                acc
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "object.filter" {
+        if args.len != 2u64 { return Value.Undefined }
+        return object_filter_rec(args[0], args[1])
+    }
+    if name == "object.subset" {
+        if args.len != 2u64 { return Value.Undefined }
+        return object_subset_rec(args[0], args[1])
+    }
+
+    // --- Strings ---
+    if name == "concat" {
+        if args.len != 2u64 { return Value.Undefined }
+        if args[0] is .String(delim) {
+            return eval_concat(delim, args[1])
+        }
+        return Value.Undefined
+    }
+    if name == "contains" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(sub)) => Value.Bool(s.contains(sub)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "endswith" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(suf)) => Value.Bool(s.ends_with(suf)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "startswith" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(pre)) => Value.Bool(s.starts_with(pre)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "lower" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => Value.String(str_to_lower(s)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "upper" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => Value.String(str_to_upper(s)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "replace" {
+        if args.len != 3u64 { return Value.Undefined }
+        return match (args[0], args[1], args[2]) {
+            (.String(s), .String(old), .String(new_s)) => {
+                if old.is_empty() {
+                    let out: str = new_s.clone()
+                    for ch in s.chars() {
+                        std.text.push_char(mut out, ch)
+                        out.push(new_s)
+                    }
+                    Value.String(move out)
+                } else {
+                    Value.String(s.replace(old, new_s))
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "split" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(delim)) => {
+                let out: Vec<Value> = Vec.new()
+                if delim.is_empty() {
+                    for ch in s.chars() {
+                        let cu: u32 = ch
+                        out.push(Value.String(std.text.from_scalar(cu)))
+                    }
+                } else {
+                    let parts: Vec<str> = s.split(delim)
+                    for part in move parts {
+                        out.push(Value.String(move part))
+                    }
+                }
+                Value.Array(move out)
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "sprintf" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(fmt), .Array(xs)) => builtin_sprintf(fmt, xs.view_of()),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "substring" {
+        if args.len != 3u64 { return Value.Undefined }
+        if args[0] is .String(s) {
+            match (args[1].as_i64(), args[2].as_i64()) {
+                (.Some(st), .Some(ln)) => return str_substring_runes(s, st, ln),
+                _ => return Value.Undefined,
+            }
+        }
+        return Value.Undefined
+    }
+    if name == "trim" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(cut)) => Value.String(str_trim_right(str_trim_left(s, cut), cut)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "trim_left" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(cut)) => Value.String(str_trim_left(s, cut)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "trim_right" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(cut)) => Value.String(str_trim_right(s, cut)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "trim_prefix" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(pre)) => {
+                if s.starts_with(pre) {
+                    Value.String(s[pre.len()..s.len()].clone())
+                } else {
+                    Value.String(s.clone())
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "trim_suffix" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(suf)) => {
+                if s.ends_with(suf) {
+                    Value.String(s[0u64..(s.len() - suf.len())].clone())
+                } else {
+                    Value.String(s.clone())
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "trim_space" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => Value.String(str_trim_space(s)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "indexof" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(needle)) => Value.Int(str_indexof(s, needle)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "indexof_n" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(needle)) => str_indexof_n(s, needle),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "format_int" {
+        if args.len != 2u64 { return Value.Undefined }
+        let base_opt: Option<i64> = args[1].as_i64()
+        if base_opt is .Some(b) {
+            if b != 2i64 && b != 8i64 && b != 10i64 && b != 16i64 {
+                return Value.Undefined
+            }
+            let base_u: u64 = b.to_u64()
+            return match args[0] {
+                .Int(iv) => Value.String(format_i64_radix(iv, base_u, false)),
+                .Float(fv) => {
+                    if !fv.is_finite() { return Value.Undefined }
+                    let neg: bool = fv < 0.0
+                    let af: f64 = if neg { (-fv).floor() } else { fv.floor() }
+                    let body: str = format_u64_radix(af.to_u64(), base_u, false)
+                    Value.String(if neg && af > 0.0 { "-${body}" } else { move body })
+                },
+                _ => Value.Undefined,
+            }
+        }
+        return Value.Undefined
+    }
+    if name == "strings.count" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(s), .String(sub)) => {
+                if sub.is_empty() {
+                    Value.Int((utf8_char_count(s) + 1u64).to_i64())
+                } else {
+                    Value.Int(std.text.count(s, sub).to_i64())
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "strings.reverse" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => Value.String(str_reverse_runes(s)),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "strings.any_prefix_match" {
+        if args.len != 2u64 { return Value.Undefined }
+        return eval_any_affix_match(args[0], args[1], true)
+    }
+    if name == "strings.any_suffix_match" {
+        if args.len != 2u64 { return Value.Undefined }
+        return eval_any_affix_match(args[0], args[1], false)
+    }
+    if name == "strings.replace_n" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.Object(entries), .String(s)) => {
+                let cur: str = s.clone()
+                for i in 0u64..entries.len() {
+                    match (entries[i].0, entries[i].1) {
+                        (.String(k), .String(v)) => {
+                            if !k.is_empty() {
+                                cur = cur.replace(k, v)
+                            }
+                        },
+                        _ => return Value.Undefined,
+                    }
+                }
+                Value.String(move cur)
+            },
+            _ => Value.Undefined,
+        }
+    }
+
+    // --- Numbers & Types ---
+    if name == "abs" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Int(i) => {
+                if i >= 0i64 { Value.Int(i) }
+                else if i == std.i64.MIN { Value.Float(9223372036854775808.0) }
+                else { Value.Int(-i) }
+            },
+            .Float(f) => value_from_f64(f.abs()),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "ceil" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Int(i) => Value.Int(i),
+            .Float(f) => value_from_f64(f.ceil()),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "floor" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Int(i) => Value.Int(i),
+            .Float(f) => value_from_f64(f.floor()),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "round" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Int(i) => Value.Int(i),
+            .Float(f) => value_from_f64(f.round()),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "numbers.range" {
+        if args.len != 2u64 { return Value.Undefined }
+        match (args[0].as_i64(), args[1].as_i64()) {
+            (.Some(a), .Some(b)) => return eval_numbers_range(a, b, 1i64),
+            _ => return Value.Undefined,
+        }
+    }
+    if name == "numbers.range_step" {
+        if args.len != 3u64 { return Value.Undefined }
+        match (args[0].as_i64(), args[1].as_i64(), args[2].as_i64()) {
+            (.Some(a), .Some(b), .Some(step)) => {
+                if step <= 0i64 { return Value.Undefined }
+                return eval_numbers_range(a, b, step)
+            },
+            _ => return Value.Undefined,
+        }
+    }
+    if name == "to_number" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .Int(i) => Value.Int(i),
+            .Float(f) => Value.Float(f),
+            .Bool(b) => Value.Int(if b { 1i64 } else { 0i64 }),
+            .Null => Value.Int(0i64),
+            .String(s) => {
+                let trimmed: str = s.trim()
+                if trimmed.is_empty() { return Value.Undefined }
+                let pi: Option<i64> = try {
+                    .Some(std.num.parse_i64(trimmed)?)
+                } catch {
+                    std.Malformed {} => .None,
+                    std.Overflow {} => .None,
+                }
+                if pi is .Some(iv) { return Value.Int(iv) }
+                let pf: Option<f64> = try {
+                    .Some(std.num.parse_f64(trimmed)?)
+                } catch {
+                    std.Malformed {} => .None,
+                }
+                if pf is .Some(fv) {
+                    if fv.is_finite() { Value.Float(fv) } else { Value.Undefined }
+                } else {
+                    Value.Undefined
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "is_number" {
+        if args.len != 1u64 { return Value.Undefined }
+        return Value.Bool(args[0].is_number())
+    }
+    if name == "is_string" {
+        if args.len != 1u64 { return Value.Undefined }
+        return Value.Bool(args[0] is .String(_))
+    }
+    if name == "is_boolean" {
+        if args.len != 1u64 { return Value.Undefined }
+        return Value.Bool(args[0] is .Bool(_))
+    }
+    if name == "is_array" {
+        if args.len != 1u64 { return Value.Undefined }
+        return Value.Bool(args[0] is .Array(_))
+    }
+    if name == "is_set" {
+        if args.len != 1u64 { return Value.Undefined }
+        return Value.Bool(args[0] is .Set(_))
+    }
+    if name == "is_object" {
+        if args.len != 1u64 { return Value.Undefined }
+        return Value.Bool(args[0] is .Object(_))
+    }
+    if name == "is_null" {
+        if args.len != 1u64 { return Value.Undefined }
+        return Value.Bool(args[0] is .Null)
+    }
+    if name == "type_name" {
+        if args.len != 1u64 { return Value.Undefined }
+        return Value.String(args[0].type_name())
+    }
+    if name == "semver.compare" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(a), .String(b)) => {
+                match (parse_semver(a), parse_semver(b)) {
+                    (.Some(sa), .Some(sb)) => Value.Int(compare_semver(sa, sb)),
+                    _ => Value.Undefined,
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+
+    // --- Encoding / Regex / Net / Crypto ---
+    if name == "json.marshal" {
+        if args.len != 1u64 { return Value.Undefined }
+        return Value.String(args[0].to_json())
+    }
+    if name == "json.unmarshal" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => Value.from_json(s) ?? Value.Undefined,
+            _ => Value.Undefined,
+        }
+    }
+    if name == "json.is_valid" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let parsed: Result<Value, RegoError> = try { Value.from_json(s)? }
+                Value.Bool(parsed.is_ok())
+            },
+            _ => Value.Bool(false),
+        }
+    }
+    if name == "base64.encode" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let bs: [u8] = s
+                Value.String(std.enc.base64_str(bs, std.enc.Base64.Standard))
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "base64.decode" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => decode_b64_str(s, std.enc.Base64.Standard),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "base64.is_valid" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let bs: [u8] = s
+                let ok: bool = try {
+                    let _ = std.enc.base64_decode_vec(bs, std.enc.Base64.Standard)?
+                    true
+                } catch {
+                    std.Malformed {} => false,
+                }
+                Value.Bool(ok)
+            },
+            _ => Value.Bool(false),
+        }
+    }
+    if name == "base64url.encode" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let bs: [u8] = s
+                Value.String(std.enc.base64_str(bs, std.enc.Base64.Url))
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "base64url.encode_no_pad" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let bs: [u8] = s
+                Value.String(std.enc.base64_str(bs, std.enc.Base64.UrlNoPad))
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "base64url.decode" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => decode_b64_str(s, std.enc.Base64.Url),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "urlquery.encode" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let out: str = ""
+                std.enc.push_percent(mut out, s, std.enc.PercentSet.Form)
+                Value.String(move out)
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "urlquery.decode" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let out: str = ""
+                let ok: bool = try {
+                    std.enc.push_percent_decode_form(mut out, s)?
+                    true
+                } catch {
+                    std.Malformed {} => false,
+                }
+                if ok { Value.String(move out) } else { Value.Undefined }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "hex.encode" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let bs: [u8] = s
+                Value.String(std.enc.hex_str(bs))
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "hex.decode" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let raw: Option<Vec<u8>> = try {
+                    .Some(std.enc.hex_decode_vec(s)?)
+                } catch {
+                    std.Malformed {} => .None,
+                }
+                if raw is .Some(v) {
+                    let text: Option<str> = try {
+                        .Some(std.text.from_utf8_slice(v.view_of())?)
+                    } catch {
+                        std.Malformed {} => .None,
+                    }
+                    if text is .Some(t) { Value.String(move t) } else { Value.Undefined }
+                } else {
+                    Value.Undefined
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "regex.match" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(pat), .String(hay)) => {
+                if compile_rego_regex(pat) is .Some(m) {
+                    Value.Bool(regex.is_match(m, hay))
+                } else {
+                    Value.Undefined
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "regex.is_valid" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(pat) => Value.Bool(compile_rego_regex(pat).is_some()),
+            _ => Value.Bool(false),
+        }
+    }
+    if name == "regex.split" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(pat), .String(hay)) => {
+                if compile_rego_regex(pat) is .Some(m) {
+                    let spans: buf<regex.Span> = regex.find_all(m, hay)
+                    let span_cnt: u64 = std.buf.len(spans)
+                    let out: Vec<Value> = Vec.with_capacity(span_cnt + 1u64)
+                    let last: u64 = 0u64
+                    for i in 0u64..span_cnt {
+                        let sp: regex.Span = std.buf.get(spans, i)
+                        if sp.lo >= last && sp.lo <= hay.len() {
+                            out.push(Value.String(hay[last..sp.lo].clone()))
+                            last = sp.hi
+                        }
+                    }
+                    if last <= hay.len() {
+                        out.push(Value.String(hay[last..hay.len()].clone()))
+                    }
+                    Value.Array(move out)
+                } else {
+                    Value.Undefined
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "net.cidr_is_valid" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => Value.Bool(parse_ip_or_cidr(s, true).is_some()),
+            _ => Value.Undefined,
+        }
+    }
+    if name == "net.cidr_contains" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(cidr), .String(target)) => {
+                match (parse_ip_or_cidr(cidr, true), parse_ip_or_cidr(target, false)) {
+                    (.Some(outer), .Some(inner)) => Value.Bool(ipnet_contains(outer, inner)),
+                    _ => Value.Undefined,
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "net.cidr_intersects" {
+        if args.len != 2u64 { return Value.Undefined }
+        return match (args[0], args[1]) {
+            (.String(c1), .String(c2)) => {
+                match (parse_ip_or_cidr(c1, true), parse_ip_or_cidr(c2, true)) {
+                    (.Some(n1), .Some(n2)) => Value.Bool(ipnet_intersects(n1, n2)),
+                    _ => Value.Undefined,
+                }
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "crypto.sha256" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let bs: [u8] = s
+                let digest: [u8; 32] = std.crypto.sha256(bs)
+                Value.String(std.enc.hex_32(digest))
+            },
+            _ => Value.Undefined,
+        }
+    }
+    if name == "crypto.sha1" {
+        if args.len != 1u64 { return Value.Undefined }
+        return match args[0] {
+            .String(s) => {
+                let bs: [u8] = s
+                let digest: [u8; 20] = std.crypto.sha1(bs)
+                Value.String(std.enc.hex_str(digest))
+            },
+            _ => Value.Undefined,
+        }
+    }
+
+    // --- Operator & Bitwise Built-in Aliases ---
+    if args.len == 2u64 {
+        if name == "plus" { return eval_binary_op(BinOp.Add, args[0], args[1]) }
+        if name == "minus" { return eval_binary_op(BinOp.Sub, args[0], args[1]) }
+        if name == "mul" { return eval_binary_op(BinOp.Mul, args[0], args[1]) }
+        if name == "div" { return eval_binary_op(BinOp.Div, args[0], args[1]) }
+        if name == "rem" { return eval_binary_op(BinOp.Mod, args[0], args[1]) }
+        if name == "and" { return eval_binary_op(BinOp.BitAnd, args[0], args[1]) }
+        if name == "or" { return eval_binary_op(BinOp.BitOr, args[0], args[1]) }
+        if name == "equal" { return eval_binary_op(BinOp.Eq, args[0], args[1]) }
+        if name == "neq" { return eval_binary_op(BinOp.Neq, args[0], args[1]) }
+        if name == "lt" { return eval_binary_op(BinOp.Lt, args[0], args[1]) }
+        if name == "lte" { return eval_binary_op(BinOp.Le, args[0], args[1]) }
+        if name == "gt" { return eval_binary_op(BinOp.Gt, args[0], args[1]) }
+        if name == "gte" { return eval_binary_op(BinOp.Ge, args[0], args[1]) }
+        if name == "bits.and" {
+            match (args[0].as_i64(), args[1].as_i64()) {
+                (.Some(a), .Some(b)) => return Value.Int(a & b),
+                _ => return Value.Undefined,
+            }
+        }
+        if name == "bits.or" {
+            match (args[0].as_i64(), args[1].as_i64()) {
+                (.Some(a), .Some(b)) => return Value.Int(a | b),
+                _ => return Value.Undefined,
+            }
+        }
+        if name == "bits.xor" {
+            match (args[0].as_i64(), args[1].as_i64()) {
+                (.Some(a), .Some(b)) => return Value.Int(a ^ b),
+                _ => return Value.Undefined,
+            }
+        }
+        if name == "bits.lsh" {
+            match (args[0].as_i64(), args[1].as_i64()) {
+                (.Some(a), .Some(s)) => {
+                    if s < 0i64 || s >= 64i64 { return Value.Undefined }
+                    return Value.Int((a.to_u64() << s.to_u64()).to_i64())
+                },
+                _ => return Value.Undefined,
+            }
+        }
+        if name == "bits.rsh" {
+            match (args[0].as_i64(), args[1].as_i64()) {
+                (.Some(a), .Some(s)) => {
+                    if s < 0i64 || s >= 64i64 { return Value.Undefined }
+                    return Value.Int(a >> s)
+                },
+                _ => return Value.Undefined,
+            }
+        }
+    }
+    if name == "bits.negate" && args.len == 1u64 {
+        if args[0].as_i64() is .Some(a) {
+            return Value.Int(a ^ -1i64)
+        }
+        return Value.Undefined
+    }
+
+    Value.Undefined
+}
+
+// --- Aggregate & Collection Sub-helpers ---
+
+priv fn eval_sum_or_prod(coll: Value, is_sum: bool) -> Value {
+    let items: Option<Vec<Value>> = match coll {
+        .Array(xs) => .Some(xs.clone()),
+        .Set(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+    if items is .Some(xs) {
+        let acc: Value = Value.Int(if is_sum { 0i64 } else { 1i64 })
+        for i in 0u64..xs.len() {
+            acc = if is_sum { arith_add(acc, xs[i]) } else { arith_mul(acc, xs[i]) }
+            if acc.is_undefined() { return Value.Undefined }
+        }
+        acc
+    } else {
+        Value.Undefined
+    }
+}
+
+priv fn eval_min_or_max(coll: Value, is_max: bool) -> Value {
+    let items: Option<Vec<Value>> = match coll {
+        .Array(xs) => .Some(xs.clone()),
+        .Set(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+    if items is .Some(xs) {
+        if xs.is_empty() { return Value.Undefined }
+        let best: Value = xs[0].clone()
+        for i in 1u64..xs.len() {
+            let c: Ordering = value_cmp(xs[i], best)
+            if (is_max && (c is .Greater)) || (!is_max && (c is .Less)) {
+                best = xs[i].clone()
+            }
+        }
+        best
+    } else {
+        Value.Undefined
+    }
+}
+
+priv fn eval_concat(delim: str, coll: Value) -> Value {
+    let items: Option<Vec<Value>> = match coll {
+        .Array(xs) => .Some(xs.clone()),
+        .Set(xs) => .Some(xs.clone()),
+        _ => .None,
+    }
+    if items is .Some(xs) {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0u64..xs.len() {
+            if i > 0u64 { out.push_str(delim) }
+            match xs[i] {
+                .String(s) => out.push_str(s),
+                _ => return Value.Undefined,
+            }
+        }
+        let joined: str = out.to_str() catch { std.Malformed {} => return Value.Undefined }
+        Value.String(move joined)
+    } else {
+        Value.Undefined
+    }
+}
+
+priv fn collect_strings(v: Value) -> Option<Vec<str>> {
+    match v {
+        .String(s) => {
+            let out: Vec<str> = Vec.with_capacity(1u64)
+            out.push(s.clone())
+            .Some(move out)
+        },
+        .Array(xs) => {
+            let out: Vec<str> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                match xs[i] {
+                    .String(s) => out.push(s.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(move out)
+        },
+        .Set(xs) => {
+            let out: Vec<str> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                match xs[i] {
+                    .String(s) => out.push(s.clone()),
+                    _ => return .None,
+                }
+            }
+            .Some(move out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn eval_any_affix_match(search: Value, base: Value, is_prefix: bool) -> Value {
+    match (collect_strings(search), collect_strings(base)) {
+        (.Some(ss), .Some(bs)) => {
+            for i in 0u64..ss.len() {
+                for j in 0u64..bs.len() {
+                    let hit: bool = if is_prefix {
+                        ss[i].starts_with(bs[j])
+                    } else {
+                        ss[i].ends_with(bs[j])
+                    }
+                    if hit { return Value.Bool(true) }
+                }
+            }
+            Value.Bool(false)
+        },
+        _ => Value.Undefined,
+    }
+}
+
+priv fn eval_numbers_range(a: i64, b: i64, step: i64) -> Value {
+    let out: Vec<Value> = Vec.new()
+    if a <= b {
+        let cur: i64 = a
+        while cur <= b {
+            if out.len() >= MAX_RANGE_LEN { return Value.Undefined }
+            out.push(Value.Int(cur))
+            let next: Option<i64> = try { .Some(cur.checked_add(step)?) } catch { std.Overflow { .. } => .None }
+            if next is .Some(n) { cur = n } else { break }
+        }
+    } else {
+        let cur: i64 = a
+        while cur >= b {
+            if out.len() >= MAX_RANGE_LEN { return Value.Undefined }
+            out.push(Value.Int(cur))
+            let next: Option<i64> = try { .Some(cur.checked_sub(step)?) } catch { std.Overflow { .. } => .None }
+            if next is .Some(n) { cur = n } else { break }
+        }
+    }
+    Value.Array(move out)
+}

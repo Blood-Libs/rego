@@ -1,0 +1,117 @@
+/// Tests for Rego v0/v1 lexer, parser, spans, comprehensions, rule heads, and depth limits.
+namespace rego
+
+test "lexer tracks line col spans raw strings and comments" {
+    let src: str = "# comment line\npackage a.b\nx := `raw\\nline` # trailing\n"
+    let toks: Vec<Token> = tokenize(src)?
+    assert toks[0].kind is .KwPackage
+    assert toks[0].span.line == 2u64
+    assert toks[0].span.col == 1u64
+    assert toks[0].newline_before
+
+    // Find raw string token
+    let found_raw: bool = for i in 0u64..toks.len() {
+        if toks[i].kind is .StringLit(s) {
+            assert s == "raw\\nline"
+            assert toks[i].span.line == 3u64
+            break true
+        }
+    } else {
+        false
+    }
+    assert found_raw
+}
+
+test "parser parses rego v0 and v1 constructs" {
+    let src: str = "package demo.authz\nimport rego.v1\nimport data.roles.bindings as rb\nimport future.keywords.every\n\ndefault allow := false\n\nallow if {\n    some role in input.roles\n    role == \"admin\"\n}\n\nallow if input.superuser\n\ntier := \"gold\" if {\n    input.score >= 90\n} else := \"silver\" if {\n    input.score >= 50\n} else := \"bronze\"\n\nperms contains p if {\n    some r in input.roles\n    some p in rb[r]\n}\n\nlegacy_set[x] {\n    x := input.tags[_]\n}\n\nscores[k] := v if {\n    some k, v in input.metrics\n    v > 0\n}\n\ndouble(n) := r if {\n    r := n * 2\n}\n"
+    let m: Module = parse_module("demo.rego", src)?
+    assert m.is_v1
+    assert m.package_path.len() == 2u64
+    assert m.package_path[0] == "demo"
+    assert m.package_path[1] == "authz"
+    assert m.imports.len() == 3u64
+    assert m.rules.len() == 8u64
+}
+
+test "parser distinguishes sets objects and comprehensions without exponential backtracking" {
+    let q1: Query = parse_query("{}")?
+    assert q1.stmts.len() == 1u64
+    match q1.stmts[0] {
+        .Expr { expr: .Object { entries, .. }, .. } => assert entries.is_empty(),
+        _ => assert false,
+    }
+
+    let q2: Query = parse_query("set()")?
+    match q2.stmts[0] {
+        .Expr { expr: .Set { items, .. }, .. } => assert items.is_empty(),
+        _ => assert false,
+    }
+
+    let q3: Query = parse_query("{1, 2, 3}")?
+    match q3.stmts[0] {
+        .Expr { expr: .Set { items, .. }, .. } => assert items.len() == 3u64,
+        _ => assert false,
+    }
+
+    let q4: Query = parse_query("[x | some x in [1, 2, 3]; x > 1]")?
+    match q4.stmts[0] {
+        .Expr { expr: .ArrayComp { body, .. }, .. } => assert body.len() == 2u64,
+        _ => assert false,
+    }
+
+    let q5: Query = parse_query("{k: v | some k, v in input}")?
+    match q5.stmts[0] {
+        .Expr { expr: .ObjectComp { body, .. }, .. } => assert body.len() == 1u64,
+        _ => assert false,
+    }
+
+    let q6: Query = parse_query("{1, 2} | {2, 3}")?
+    match q6.stmts[0] {
+        .Expr { expr: .Binary { op: .BitOr, .. }, .. } => {},
+        _ => assert false,
+    }
+}
+
+test "parser reports span on syntax error and rejects excessive nesting with recovery" {
+    let bad: Result<Module, RegoError> = try {
+        parse_module("bad.rego", "not_a_package x := 1")?
+    }
+    match bad {
+        .Err(.ParseError { span, .. }) => {
+            assert span.line == 1u64
+            assert span.col == 1u64
+        },
+        _ => assert false,
+    }
+
+    // Deeply nested brackets > MAX_DEPTH (ported from regorus tests/parser_nesting.rs)
+    let deep: str = ""
+    for _ in 0u64..150u64 { deep.push("[") }
+    deep.push("1")
+    for _ in 0u64..150u64 { deep.push("]") }
+
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("safe.rego", "package safe\nanswer := 7")?
+    let bad_mod: Result<str, RegoError> = try {
+        eng.add_policy("deep.rego", "package deep\nr := ${deep}")?
+    }
+    assert bad_mod is .Err(.DepthLimitExceeded { .. })
+
+    let bad_q: Result<QueryResults, RegoError> = try { eng.eval_query(deep)? }
+    assert bad_q is .Err(.DepthLimitExceeded { .. })
+
+    // Engine remains completely usable after depth failure!
+    assert eng.eval_rule("data.safe.answer")? == Value.Int(7i64)
+    assert eng.eval_bool_query("1 == 1")?
+}
+
+test "parser rejects unterminated string and invalid escape" {
+    let r1: Result<Vec<Token>, RegoError> = try { tokenize("\"unterminated")? }
+    assert r1 is .Err(.LexError { .. })
+
+    let r2: Result<Vec<Token>, RegoError> = try { tokenize("`raw unterminated")? }
+    assert r2 is .Err(.LexError { .. })
+
+    let r3: Result<Vec<Token>, RegoError> = try { tokenize("\"bad\\q\"")? }
+    assert r3 is .Err(.LexError { .. })
+}

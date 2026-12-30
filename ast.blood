@@ -1,0 +1,153 @@
+/// Abstract Syntax Tree (AST) for OPA Rego v0 and v1 policies and queries.
+namespace rego
+
+/// Binary operators in Rego expressions.
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Eq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    BitAnd,
+    BitOr,
+}
+
+/// A path segment in a Rego reference (`a.b[c]`).
+pub enum RefKey {
+    Dot { name: str, span: Span },
+    Index { expr: Box<Expr>, span: Span },
+}
+
+/// A `with target as value` modifier attached to a statement.
+pub struct WithMod {
+    pub target: Vec<RefKey>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+/// An expression in Rego.
+pub enum Expr {
+    Literal { value: Value, span: Span },
+    Var { name: str, span: Span },
+    Wildcard { span: Span },
+    Ref { base: Box<Expr>, keys: Vec<RefKey>, span: Span },
+    Array { items: Vec<Expr>, span: Span },
+    Set { items: Vec<Expr>, span: Span },
+    Object { entries: Vec<(Expr, Expr)>, span: Span },
+    ArrayComp { term: Box<Expr>, body: Vec<Stmt>, span: Span },
+    SetComp { term: Box<Expr>, body: Vec<Stmt>, span: Span },
+    ObjectComp { key: Box<Expr>, val: Box<Expr>, body: Vec<Stmt>, span: Span },
+    Call { path: Vec<str>, args: Vec<Expr>, span: Span },
+    UnaryMinus { inner: Box<Expr>, span: Span },
+    Not { inner: Box<Expr>, span: Span },
+    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr>, span: Span },
+    Assign { left: Box<Expr>, right: Box<Expr>, span: Span },
+    Unify { left: Box<Expr>, right: Box<Expr>, span: Span },
+    In { key: Option<Box<Expr>>, val: Box<Expr>, coll: Box<Expr>, span: Span },
+}
+
+pub fn Expr.span(e: Expr) -> Span {
+    match e {
+        .Literal { span, .. } => span,
+        .Var { span, .. } => span,
+        .Wildcard { span } => span,
+        .Ref { span, .. } => span,
+        .Array { span, .. } => span,
+        .Set { span, .. } => span,
+        .Object { span, .. } => span,
+        .ArrayComp { span, .. } => span,
+        .SetComp { span, .. } => span,
+        .ObjectComp { span, .. } => span,
+        .Call { span, .. } => span,
+        .UnaryMinus { span, .. } => span,
+        .Not { span, .. } => span,
+        .Binary { span, .. } => span,
+        .Assign { span, .. } => span,
+        .Unify { span, .. } => span,
+        .In { span, .. } => span,
+    }
+}
+
+/// A statement inside a rule body, query, comprehension body, or `every` body.
+pub enum Stmt {
+    Expr { expr: Expr, with_mods: Vec<WithMod>, span: Span },
+    SomeDecl { vars: Vec<str>, span: Span },
+    SomeIn { key: Option<Expr>, val: Expr, coll: Expr, with_mods: Vec<WithMod>, span: Span },
+    Every { key: Option<str>, val: str, domain: Expr, body: Vec<Stmt>, with_mods: Vec<WithMod>, span: Span },
+}
+
+/// An `else` branch chained to a complete rule or user-defined function.
+pub struct ElseBranch {
+    pub value: Option<Expr>,
+    pub body: Vec<Stmt>,
+    pub next: Option<Box<ElseBranch>>,
+    pub span: Span,
+}
+
+/// All Rego rule forms: `default`, complete rules, partial sets, partial objects, and functions.
+pub enum Rule {
+    Default {
+        path: Vec<str>,
+        value: Expr,
+        span: Span,
+    },
+    Complete {
+        name: str,
+        ref_tail: Vec<RefKey>,
+        value: Option<Expr>,
+        body: Vec<Stmt>,
+        else_branch: Option<Box<ElseBranch>>,
+        span: Span,
+    },
+    PartialSet {
+        name: str,
+        ref_tail: Vec<RefKey>,
+        key: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    PartialObject {
+        name: str,
+        ref_tail: Vec<RefKey>,
+        key: Expr,
+        value: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Function {
+        name: str,
+        params: Vec<Expr>,
+        value: Option<Expr>,
+        body: Vec<Stmt>,
+        else_branch: Option<Box<ElseBranch>>,
+        span: Span,
+    },
+}
+
+/// A Rego `import` directive (`import data.a.b as c`, `import rego.v1`, `import future.keywords.*`).
+pub struct Import {
+    pub path: Vec<str>,
+    pub alias: Option<str>,
+    pub span: Span,
+}
+
+/// A parsed Rego policy module (`package ...`, `import ...`, rules).
+pub struct Module {
+    pub source_name: str,
+    pub package_path: Vec<str>,
+    pub imports: Vec<Import>,
+    pub rules: Vec<Rule>,
+    pub is_v1: bool,
+}
+
+/// A parsed standalone Rego query (one or more statements).
+pub struct Query {
+    pub stmts: Vec<Stmt>,
+}

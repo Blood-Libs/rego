@@ -1,0 +1,282 @@
+/// Deep evaluator tests covering Rego v0/v1 semantics: default/else, partial sets/objects,
+/// comprehensions, some/every, negation, bidirectional unification, with overrides, user functions,
+/// multi-package imports, memoization, conflict errors, recursion detection, and Undefined handling.
+namespace rego
+
+test "eval default complete rules and else chains including undefined fallback" {
+    let policy: str = "package test\nimport rego.v1\n\ndefault allow := false\nallow if {\n    input.role == \"admin\"\n}\n\ntier := \"vip\" if {\n    input.points >= 100\n} else := \"regular\" if {\n    input.points >= 10\n} else := \"new\"\n\n# Ported from regorus rule/else.yaml: undefined RHS triggers else branch\nfallback := data.missing_key if {\n    true\n} else := 2 if {\n    true\n}\n"
+    let eng: Engine = Engine.new()
+    let pkg: str = eng.add_policy("rules.rego", policy)?
+    assert pkg == "data.test"
+
+    eng.set_input_json("{\"role\":\"user\",\"points\":5}")?
+    assert !eng.eval_bool_query("data.test.allow")?
+    assert eng.eval_rule("data.test.tier")? == Value.String("new")
+    assert eng.eval_rule("data.test.fallback")? == Value.Int(2i64)
+
+    eng.set_input_json("{\"role\":\"admin\",\"points\":50}")?
+    assert eng.eval_bool_query("data.test.allow")?
+    assert eng.eval_rule("data.test.tier")? == Value.String("regular")
+
+    eng.set_input_json("{\"role\":\"admin\",\"points\":200}")?
+    assert eng.eval_rule("data.test.tier")? == Value.String("vip")
+}
+
+test "eval partial sets partial objects and empty virtual documents" {
+    let policy: str = "package p\nimport rego.v1\n\nroles contains r if {\n    some r in input.direct_roles\n}\nroles contains \"viewer\" if {\n    input.authenticated\n}\n\n# v0 style partial set\ntags[t] {\n    t := input.tags[_]\n    startswith(t, \"prod-\")\n}\n\n# Partial object\nscores[k] := v * 2 if {\n    some k, v in input.raw_scores\n    v > 0\n}\n"
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("partial.rego", policy)?
+
+    // Empty case: partial sets yield empty set, partial objects yield empty object
+    eng.set_input_json("{\"direct_roles\":[],\"authenticated\":false,\"tags\":[\"dev-1\"],\"raw_scores\":{\"a\":0}}")?
+    assert eng.eval_rule("data.p.roles")? == Value.empty_set()
+    assert eng.eval_rule("data.p.tags")? == Value.empty_set()
+    assert eng.eval_rule("data.p.scores")? == Value.empty_object()
+
+    // Populated case
+    eng.set_input_json("{\"direct_roles\":[\"editor\",\"admin\"],\"authenticated\":true,\"tags\":[\"prod-us\",\"dev-1\",\"prod-eu\"],\"raw_scores\":{\"a\":3,\"b\":-1,\"c\":5}}")?
+    assert eng.eval_rule("data.p.roles")? == Value.make_set([Value.String("admin"), Value.String("editor"), Value.String("viewer")])
+    assert eng.eval_rule("data.p.tags")? == Value.make_set([Value.String("prod-eu"), Value.String("prod-us")])
+    assert eng.eval_rule("data.p.scores")? == Value.from_json("{\"a\":6,\"c\":10}")?
+}
+
+test "eval complete and partial object conflict detection" {
+    // Identical outputs across multiple rule bodies succeed
+    let ok_pol: str = "package ok\nx := 1 if { true }\nx := 1 if { true }\n"
+    let eng_ok: Engine = Engine.new()
+    let _ = eng_ok.add_policy("ok.rego", ok_pol)?
+    assert eng_ok.eval_rule("data.ok.x")? == Value.Int(1i64)
+
+    // Conflicting outputs in complete rule fail with ConflictError
+    let bad_pol: str = "package bad\nx := 1 if { true }\nx := 2 if { true }\n"
+    let eng_bad: Engine = Engine.new()
+    let _ = eng_bad.add_policy("bad.rego", bad_pol)?
+    let res1: Result<Value, RegoError> = try { eng_bad.eval_rule("data.bad.x")? }
+    assert res1 is .Err(.ConflictError { .. })
+
+    // Conflicting values for same key in partial object fail with ConflictError
+    let bad_obj: str = "package badobj\no[\"k\"] := 1 if { true }\no[\"k\"] := 2 if { true }\n"
+    let eng_obj: Engine = Engine.new()
+    let _ = eng_obj.add_policy("badobj.rego", bad_obj)?
+    let res2: Result<Value, RegoError> = try { eng_obj.eval_rule("data.badobj.o")? }
+    assert res2 is .Err(.ConflictError { .. })
+}
+
+test "eval comprehensions array set object arbitrary keys and conflicts" {
+    let policy: str = "package compr\nimport rego.v1\n\nevens := [x | some x in [1, 2, 3, 4, 5, 6]; x % 2 == 0]\nuniq_mods := {x % 3 | some x in [1, 2, 3, 4, 5, 6]}\n\n# Ported from regorus compr/object.yaml: non-string keys and wildcard key\narb := {k: 1 | k = [\"Hello\", \"world\", 1][_]}\nkey_loop := {[\"Hello\", \"world\", 1][_]: 1 | true}\nsame_kv := {k: v | k = [\"Hello\", \"world\", 1][_]; v = [1, 1][_]}\n"
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("compr.rego", policy)?
+
+    assert eng.eval_rule("data.compr.evens")? == Value.array([Value.Int(2i64), Value.Int(4i64), Value.Int(6i64)])
+    assert eng.eval_rule("data.compr.uniq_mods")? == Value.make_set([Value.Int(0i64), Value.Int(1i64), Value.Int(2i64)])
+
+    let want_arb: Value = Value.make_object([
+        (Value.Int(1i64), Value.Int(1i64)),
+        (Value.String("Hello"), Value.Int(1i64)),
+        (Value.String("world"), Value.Int(1i64)),
+    ])
+    assert eng.eval_rule("data.compr.arb")? == want_arb
+    assert eng.eval_rule("data.compr.key_loop")? == want_arb
+    assert eng.eval_rule("data.compr.same_kv")? == want_arb
+
+    // Conflicting values for same key in object comprehension
+    let bad_c: Result<QueryResults, RegoError> = try {
+        eng.eval_query("{k: v | k = [\"a\"][_]; v = [1, 2][_]}")?
+    }
+    assert bad_c is .Err(.ConflictError { .. })
+}
+
+test "eval some in every and variable shadowing ported from regorus" {
+    let policy: str = "package every_test\nimport future.keywords\n\nx1 = y {\n    every x in [1, 2, 3] {\n        x > 0\n    }\n    every key, x in [1, 2, 3] {\n        x == key + 1\n    }\n    key = 5\n    x = 95\n    # Inner loop vars shadow outer locals without mutating them\n    every key, x in [1, 2, 3] {\n        x == key + 1\n    }\n    y = x + key\n}\n\nx2 = y {\n    every x in {1, 2, 3} {\n        x > 0\n    }\n    every key, x in {1, 2, 3} {\n        x == key\n    }\n    key = 5\n    x = 95\n    every key, x in {1, 2, 3} {\n        x == key\n    }\n    y = x + key\n}\n\nx3 = y {\n    every x in {1: 2, 3: 4} {\n        x >= 2\n        x % 2 == 0\n    }\n    every key, x in {1: 2, 3: 4} {\n        x == key + 1\n    }\n    y = 100\n}\n\n# Non-aggregate domains fail (yield undefined)\nx4 = y {\n    every _, _ in 1 { false }\n    y = 100\n}\n\n# Empty collection succeeds vacuously\nx_empty := true if {\n    every x in [] { x > 999 }\n}\n\n# some with destructuring pattern\npairs_sum := [a + b | some [a, b] in [[1, 2], [10, 20]]]\n"
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("every.rego", policy)?
+
+    assert eng.eval_rule("data.every_test.x1")? == Value.Int(100i64)
+    assert eng.eval_rule("data.every_test.x2")? == Value.Int(100i64)
+    assert eng.eval_rule("data.every_test.x3")? == Value.Int(100i64)
+    assert eng.eval_rule("data.every_test.x4")? is .Undefined
+    assert eng.eval_rule("data.every_test.x_empty")? == Value.Bool(true)
+    assert eng.eval_rule("data.every_test.pairs_sum")? == Value.array([Value.Int(3i64), Value.Int(30i64)])
+}
+
+test "eval negation in operator and bidirectional unification" {
+    let eng: Engine = Engine.new()
+
+    // Negation semantics
+    assert eng.eval_bool_query("not false")?
+    assert !eng.eval_bool_query("not true")?
+    assert !eng.eval_bool_query("not 0")?
+    assert !eng.eval_bool_query("not \"\"")?
+    assert !eng.eval_bool_query("not null")?
+    assert eng.eval_bool_query("not (1 / 0 == 1)")?
+
+    // `in` operator on array, set, object (values vs key, value)
+    assert eng.eval_bool_query("2 in [1, 2, 3]")?
+    assert !eng.eval_bool_query("9 in [1, 2, 3]")?
+    assert eng.eval_bool_query("1, 20 in [10, 20, 30]")?
+    assert eng.eval_bool_query("\"val\" in {\"k\": \"val\"}")?
+    assert !eng.eval_bool_query("\"k\" in {\"k\": \"val\"}")?
+    assert eng.eval_bool_query("\"k\", \"val\" in {\"k\": \"val\"}")?
+    assert eng.eval_bool_query("\"x\" in {\"x\", \"y\"}")?
+
+    // Bidirectional unification `[a, b] = [1, 2]`, `[1, x] = [y, 2]`, `{"k": v} = obj`
+    let qr1: QueryResults = eng.eval_query("[a, b] = [10, 20]; c := a + b")?
+    assert qr1.len() == 1u64
+    assert qr1.result[0].bindings.object_get_str("a") == .Some(Value.Int(10i64))
+    assert qr1.result[0].bindings.object_get_str("b") == .Some(Value.Int(20i64))
+    assert qr1.result[0].bindings.object_get_str("c") == .Some(Value.Int(30i64))
+
+    let qr2: QueryResults = eng.eval_query("[1, x] = [y, 2]")?
+    assert qr2.len() == 1u64
+    assert qr2.result[0].bindings.object_get_str("x") == .Some(Value.Int(2i64))
+    assert qr2.result[0].bindings.object_get_str("y") == .Some(Value.Int(1i64))
+
+    let qr3: QueryResults = eng.eval_query("{\"k\": v, \"n\": 5} = {\"k\": \"ok\", \"n\": m}")?
+    assert qr3.len() == 1u64
+    assert qr3.result[0].bindings.object_get_str("v") == .Some(Value.String("ok"))
+    assert qr3.result[0].bindings.object_get_str("m") == .Some(Value.Int(5i64))
+
+    // Backtracking query with multiple solutions
+    let qr4: QueryResults = eng.eval_query("some i; x := [10, 20, 30][i]; x > 15")?
+    assert qr4.len() == 2u64
+    assert qr4.result[0].bindings.object_get_str("i") == .Some(Value.Int(1i64))
+    assert qr4.result[0].bindings.object_get_str("x") == .Some(Value.Int(20i64))
+    assert qr4.result[1].bindings.object_get_str("i") == .Some(Value.Int(2i64))
+    assert qr4.result[1].bindings.object_get_str("x") == .Some(Value.Int(30i64))
+}
+
+test "eval with overrides input data mocks and zero state leakage" {
+    let policy: str = "package w\nimport rego.v1\n\ndefault allow := false\nallow if {\n    input.user.role == \"admin\"\n    data.config.enabled == true\n}\n\ncheck_override if {\n    allow with input.user.role as \"admin\" with data.config.enabled as true\n}\n\n# Evaluate allow first (memoized false), then override with input, then check allow again\nno_leak := [before, during, after] if {\n    before := allow\n    during := allow with input as {\"user\": {\"role\": \"admin\"}} with data.config as {\"enabled\": true}\n    after := allow\n}\n\n# Function mocking with `with`\norig_fn(x) := x + 1\nmock_fn(x) := x * 10\ncall_normal := orig_fn(5)\ncall_mocked := orig_fn(5) with orig_fn as mock_fn\ncall_const_mock := orig_fn(5) with orig_fn as 999\n"
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("with.rego", policy)?
+    eng.add_data_json("{\"config\":{\"enabled\":false}}")?
+    eng.set_input_json("{\"user\":{\"role\":\"guest\"}}")?
+
+    assert !eng.eval_bool_query("data.w.allow")?
+    assert eng.eval_bool_query("data.w.check_override")?
+    assert eng.eval_rule("data.w.no_leak")? == Value.array([Value.Bool(false), Value.Bool(true), Value.Bool(false)])
+
+    assert eng.eval_rule("data.w.call_normal")? == Value.Int(6i64)
+    assert eng.eval_rule("data.w.call_mocked")? == Value.Int(50i64)
+    assert eng.eval_rule("data.w.call_const_mock")? == Value.Int(999i64)
+    // Engine reuse does not retain mocked state
+    assert eng.eval_rule("data.w.call_normal")? == Value.Int(6i64)
+    assert !eng.eval_bool_query("data.w.allow")?
+}
+
+test "eval user functions multi-package imports ref-head rules and recursion detection" {
+    let lib_pol: str = "package utils.math\nimport rego.v1\n\nfact(0) := 1\nfact(n) := n * fact(n - 1) if { n > 0 }\n\nclamp_pos(x) := x if { x > 0 } else := 0\n"
+    let main_pol: str = "package app.main\nimport rego.v1\nimport data.utils.math as m\nimport input.req as r\n\nfact5 := m.fact(5)\nc1 := m.clamp_pos(-7)\nc2 := m.clamp_pos(9)\nmethod := r.method\n\n# Ref-head rules\nmeta.env := \"prod\"\nmeta.tags contains \"v1\"\nmeta.tags contains \"fast\"\n"
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("math.rego", lib_pol)?
+    let _ = eng.add_policy("main.rego", main_pol)?
+    eng.set_input_json("{\"req\":{\"method\":\"GET\"}}")?
+
+    assert eng.eval_rule("data.app.main.fact5")? == Value.Int(120i64)
+    assert eng.eval_rule("data.app.main.c1")? == Value.Int(0i64)
+    assert eng.eval_rule("data.app.main.c2")? == Value.Int(9i64)
+    assert eng.eval_rule("data.app.main.method")? == Value.String("GET")
+    assert eng.eval_rule("data.app.main.meta.env")? == Value.String("prod")
+    assert eng.eval_rule("data.app.main.meta.tags")? == Value.make_set([Value.String("fast"), Value.String("v1")])
+
+    let pkgs: Vec<str> = eng.get_packages()
+    assert pkgs.len() == 2u64
+
+    // Cyclic rule recursion detection
+    let cyc_eng: Engine = Engine.new()
+    let _ = cyc_eng.add_policy("cyc.rego", "package cyc\na := b\nb := a\n")?
+    let cyc_res: Result<Value, RegoError> = try { cyc_eng.eval_rule("data.cyc.a")? }
+    assert cyc_res is .Err(.RecursionError { .. })
+
+    // Infinite function recursion hits DepthLimitExceeded
+    let inf_eng: Engine = Engine.new()
+    let _ = inf_eng.add_policy("inf.rego", "package inf\nloop_fn(n) := loop_fn(n + 1)\nval := loop_fn(0)\n")?
+    let inf_res: Result<Value, RegoError> = try { inf_eng.eval_rule("data.inf.val")? }
+    assert inf_res is .Err(.DepthLimitExceeded { .. })
+}
+
+test "eval one-shot helper clear_data and QueryResults json formatting" {
+    let qr: QueryResults = eval_once(EvalRequest {
+        policy: "package s\nmsg := sprintf(\"hi %s\", [input.name])\n",
+        input_json: "{\"name\":\"blood\"}",
+        query: "data.s.msg",
+    })?
+    assert !qr.is_empty()
+    assert qr.first_value() == .Some(Value.String("hi blood"))
+    assert qr.to_json() == "{\"result\":[{\"expressions\":[{\"value\":\"hi blood\"}]}]}"
+
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("d.rego", "package d\nv := data.x\n")?
+    eng.add_data_json("{\"x\":42}")?
+    assert eng.eval_rule("data.d.v")? == Value.Int(42i64)
+    eng.clear_data()
+    assert eng.eval_rule("data.d.v")? is .Undefined
+
+    // Non-boolean query fails eval_bool_query, returns false on eval_allow_query
+    let nb: Result<bool, RegoError> = try { eng.eval_bool_query("1 + 2")? }
+    assert nb is .Err(.EvalError { .. })
+    assert !eng.eval_allow_query("1 + 2")?
+    assert eng.eval_allow_query("2 + 2 == 4")?
+    assert !eng.eval_bool_query("1 > 2")?
+    assert eng.eval_bool_query("1 < 2")?
+}
+
+test "eval multi-file same package materialization and nested subpackages" {
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("p1.rego", "package company.auth\nimport rego.v1\nroles contains \"base\"\ndefault flag := true\nflag := false if { input.disable }\n")?
+    let _ = eng.add_policy("p2.rego", "package company.auth\nimport rego.v1\nroles contains \"extra\"\nundef_rule := 1 if { false }\n")?
+    let _ = eng.add_policy("sub.rego", "package company.auth.sub\nversion := 2\n")?
+    eng.add_data_json("{\"company\":{\"auth\":{\"static_cfg\":\"ok\"}}}")?
+    eng.set_input_json("{\"disable\":true}")?
+
+    // Explicit `false` beats `default true`!
+    assert eng.eval_rule("data.company.auth.flag")? == Value.Bool(false)
+
+    // Materialize entire package `data.company.auth`
+    let pkg_obj: Value = eng.eval_rule("data.company.auth")?
+    assert pkg_obj.object_get_str("flag") == .Some(Value.Bool(false))
+    assert pkg_obj.object_get_str("static_cfg") == .Some(Value.String("ok"))
+    assert pkg_obj.object_get_str("roles") == .Some(Value.make_set([Value.String("base"), Value.String("extra")]))
+    assert pkg_obj.object_get_str("undef_rule") is .None
+    let sub_val: Option<Value> = pkg_obj.object_get_str("sub")
+    assert sub_val == .Some(Value.from_json("{\"version\":2}")?)
+}
+
+test "eval set algebra operators precedence chained wildcards and undefined safety" {
+    let eng: Engine = Engine.new()
+    // Operator precedence & set ops
+    assert eng.eval_rule("1 + 2 * 3")? == Value.Int(7i64)
+    assert eng.eval_rule("-2 + 5")? == Value.Int(3i64)
+    assert eng.eval_rule("10 - 3 - 2")? == Value.Int(5i64)
+    assert eng.eval_rule("20 / 4 / 2")? == Value.Float(2.5)
+    assert eng.eval_rule("7 % 4")? == Value.Int(3i64)
+    assert eng.eval_bool_query("1 + 2 in [2, 3, 4]")?
+    assert eng.eval_rule("({1, 2, 3} | {3, 4}) & {2, 3, 4, 5}")? == Value.make_set([Value.Int(2i64), Value.Int(3i64), Value.Int(4i64)])
+    assert eng.eval_rule("{1, 2, 3, 4} - {2, 4}")? == Value.make_set([Value.Int(1i64), Value.Int(3i64)])
+
+    // Strict Undefined handling: domain errors never crash and cleanly trigger else / default
+    let pol: str = "package safe_ops\nimport rego.v1\n\ndefault div_res := -1\ndiv_res := input.a / input.b\n\nmod_safe := input.a % input.b if { true } else := 999\nidx_safe := input.arr[input.i] if { true } else := \"oob\"\n\n# Chained wildcards across 2D matrix\nflat := [x | x := input.mat[_][_]; x > 2]\n\n# Built-in mock with `with` + failing branch does not leak\nbuiltin_mock := count([1, 2]) with count as 42\nno_leak_builtin := [a, b] if {\n    not (count([1, 2]) == 99) with count as 100\n    a := count([1, 2])\n    b := builtin_mock\n}\n"
+    let _ = eng.add_policy("safe.rego", pol)?
+    eng.set_input_json("{\"a\":10,\"b\":0,\"arr\":[1,2],\"i\":99,\"mat\":[[1,3],[2,4,5]]}")?
+
+    assert eng.eval_rule("data.safe_ops.div_res")? == Value.Int(-1i64)
+    assert eng.eval_rule("data.safe_ops.mod_safe")? == Value.Int(999i64)
+    assert eng.eval_rule("data.safe_ops.idx_safe")? == Value.String("oob")
+    assert eng.eval_rule("data.safe_ops.flat")? == Value.array([Value.Int(3i64), Value.Int(4i64), Value.Int(5i64)])
+    assert eng.eval_rule("data.safe_ops.no_leak_builtin")? == Value.array([Value.Int(2i64), Value.Int(42i64)])
+}
+
+test "eval rule memoization across comprehension loop" {
+    let pol: str = "package memo\nimport rego.v1\n\nexpensive := sum(numbers.range(1, 50))\nresults := [expensive + x | some x in numbers.range(1, 40)]\n"
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("memo.rego", pol)?
+    let arr: Value = eng.eval_rule("data.memo.results")?
+    match arr {
+        .Array(xs) => {
+            assert xs.len() == 40u64
+            assert xs[0] == Value.Int(1276i64)
+            assert xs[39] == Value.Int(1315i64)
+        },
+        _ => assert false,
+    }
+}

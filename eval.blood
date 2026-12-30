@@ -1,0 +1,2335 @@
+/// OPA Rego backtracking evaluator with bidirectional unification, rule memoization,
+/// recursion detection, `with` override scoping, comprehensions, `some`/`every`, and multi-package resolution.
+namespace rego
+
+// --- Local Variable Environment ---
+
+/// Local variable bindings for a single backtracking branch.
+pub struct Env {
+    pub bindings: Vec<(str, Value)>,
+    pub declared: Vec<str>,
+}
+
+pub fn Env.new() -> Env {
+    Env { bindings: Vec.new(), declared: Vec.new() }
+}
+
+pub fn Env.get(env: Env, name: str) -> Option<Value> {
+    let i: u64 = env.bindings.len()
+    while i > 0u64 {
+        i -= 1u64
+        if env.bindings[i].0 == name {
+            return .Some(env.bindings[i].1.clone())
+        }
+    }
+    .None
+}
+
+pub fn Env.has_binding(env: Env, name: str) -> bool {
+    for i in 0u64..env.bindings.len() {
+        if env.bindings[i].0 == name { return true }
+    }
+    false
+}
+
+pub fn Env.is_declared(env: Env, name: str) -> bool {
+    for i in 0u64..env.declared.len() {
+        if env.declared[i] == name { return true }
+    }
+    false
+}
+
+pub fn Env.declare(mut env: Env, name: str) {
+    if name == "_" { return }
+    if !env.is_declared(name) {
+        env.declared.push(name.clone())
+    }
+}
+
+pub fn Env.bind(mut env: Env, name: str, move val: Value) {
+    if name == "_" { return }
+    for i in 0u64..env.bindings.len() {
+        if env.bindings[i].0 == name {
+            let _ = std.Vec.replace(mut env.bindings, i, (name.clone(), move val)) ?? ("", Value.Null)
+            return
+        }
+    }
+    env.bindings.push((name.clone(), move val))
+}
+
+pub fn Env.to_object(env: Env) -> Value {
+    let entries: Vec<(Value, Value)> = Vec.with_capacity(env.bindings.len())
+    for i in 0u64..env.bindings.len() {
+        entries.push((Value.String(env.bindings[i].0.clone()), env.bindings[i].1.clone()))
+    }
+    Value.make_object(move entries)
+}
+
+// --- Program & Evaluation State ---
+
+/// Immutable snapshot of loaded policy modules, base data, and input document.
+pub struct Program {
+    pub modules: Vec<Module>,
+    pub base_data: Value,
+    pub input: Value,
+}
+
+/// Active `with target as value` override entry on the evaluation stack.
+priv struct WithOverride {
+    priv root: str,
+    priv path: Vec<Value>,
+    priv value: Value,
+    priv func_target: Option<Vec<str>>,
+}
+
+/// Mutable per-evaluation state (rule memoization cache, recursion guard, `with` stack, depth).
+pub struct EvalState {
+    priv memo: Map<str, Value>,
+    priv active_rules: Vec<str>,
+    priv with_stack: Vec<WithOverride>,
+    priv depth: u64,
+}
+
+pub fn EvalState.new() -> EvalState {
+    EvalState {
+        memo: Map.new(),
+        active_rules: Vec.new(),
+        with_stack: Vec.new(),
+        depth: 0u64,
+    }
+}
+
+priv fn state_enter(mut st: EvalState) fails { RegoError } {
+    if st.depth >= MAX_DEPTH {
+        fail RegoError.depth_limit(MAX_DEPTH)
+    }
+    st.depth += 1u64
+}
+
+priv fn state_leave(mut st: EvalState) {
+    if st.depth > 0u64 {
+        st.depth -= 1u64
+    }
+}
+
+// --- Path & Package Helpers ---
+
+pub fn join_pkg_path(parts: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..parts.len {
+        if i > 0u64 { out.push(".") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn pkg_matches_parts(pkg: [str], target: [str]) -> bool {
+    if pkg.len != target.len { return false }
+    for i in 0u64..pkg.len {
+        if pkg[i] != target[i] { return false }
+    }
+    true
+}
+
+priv fn pkg_starts_with(pkg: [str], prefix: [str]) -> bool {
+    if pkg.len < prefix.len { return false }
+    for i in 0u64..prefix.len {
+        if pkg[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn rule_name_of(r: Rule) -> view str {
+    match r {
+        .Default { path, .. } => if path.is_empty() { "" } else { path[0][0..path[0].len()] },
+        .Complete { name, .. } => name[0..name.len()],
+        .PartialSet { name, .. } => name[0..name.len()],
+        .PartialObject { name, .. } => name[0..name.len()],
+        .Function { name, .. } => name[0..name.len()],
+    }
+}
+
+/// Returns `true` if any module in package `pkg` defines a non-function rule named `name`.
+priv fn package_has_rule(prog: Program, pkg: [str], name: str) -> bool {
+    for mi in 0u64..prog.modules.len() {
+        if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+        for ri in 0u64..prog.modules[mi].rules.len() {
+            match prog.modules[mi].rules[ri] {
+                .Function { .. } => {},
+                .Default { path, .. } => {
+                    if !path.is_empty() && path[0] == name { return true }
+                },
+                .Complete { name: rn, .. } => {
+                    if rn == name { return true }
+                },
+                .PartialSet { name: rn, .. } => {
+                    if rn == name { return true }
+                },
+                .PartialObject { name: rn, .. } => {
+                    if rn == name { return true }
+                },
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if any module in package `pkg` defines a function named `name` with `arity` params.
+priv fn package_has_function(prog: Program, pkg: [str], name: str, arity: u64) -> bool {
+    for mi in 0u64..prog.modules.len() {
+        if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+        for ri in 0u64..prog.modules[mi].rules.len() {
+            match prog.modules[mi].rules[ri] {
+                .Function { name: fn_name, params, .. } => {
+                    if fn_name == name && params.len() == arity { return true }
+                },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `pkg` is a package or strict prefix of any loaded module's package.
+priv fn has_package_or_prefix(prog: Program, prefix: [str]) -> bool {
+    for mi in 0u64..prog.modules.len() {
+        if pkg_starts_with(prog.modules[mi].package_path.view_of(), prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves an import alias in module `mod_idx` (if `mod_idx < prog.modules.len()`).
+/// Returns the imported path (e.g. `["data", "foo", "bar"]` or `["input", "user"]`).
+priv fn lookup_import(prog: Program, mod_idx: Option<u64>, name: str) -> Option<Vec<str>> {
+    if mod_idx is .Some(mi) {
+        if mi >= prog.modules.len() { return .None }
+        let imps: [Import] = prog.modules[mi].imports.view_of()
+        for i in 0u64..imps.len {
+            let p: [str] = imps[i].path.view_of()
+            if p.is_empty() { continue }
+            if p[0] == "rego" || p[0] == "future" { continue }
+            let eff_alias: view str = match imps[i].alias {
+                .Some(a) => a[0..a.len()],
+                .None => p[p.len - 1u64][0..p[p.len - 1u64].len()],
+            }
+            if eff_alias == name {
+                return .Some(imps[i].path.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up a path of string keys inside `base_data`.
+priv fn lookup_base_data_str(base: Value, path: [str]) -> Option<Value> {
+    let cur: Value = base.clone()
+    for i in 0u64..path.len {
+        if cur.object_get_str(path[i]) is .Some(next) {
+            cur = move next
+        } else {
+            return .None
+        }
+    }
+    .Some(move cur)
+}
+
+/// Returns `true` if `name` is resolvable as a known non-local identifier in the current scope
+/// (`input`, `data`, bound in `env`, import alias, same-package rule, or base_data under current pkg).
+priv fn is_unbound_local_var(prog: Program, mod_idx: Option<u64>, env: Env, name: str) -> bool {
+    if name == "_" { return true }
+    if name == "input" || name == "data" { return false }
+    if env.has_binding(name) { return false }
+    if env.is_declared(name) { return true }
+    if lookup_import(prog, mod_idx, name).is_some() { return false }
+    if mod_idx is .Some(mi) {
+        if mi < prog.modules.len() {
+            let pkg: [str] = prog.modules[mi].package_path.view_of()
+            if package_has_rule(prog, pkg, name) { return false }
+            let full: Vec<str> = prog.modules[mi].package_path.clone()
+            full.push(name.clone())
+            if lookup_base_data_str(prog.base_data, full.view_of()).is_some() { return false }
+            if has_package_or_prefix(prog, full.view_of()) { return false }
+        }
+    }
+    true
+}
+
+// --- `with` Override Patching Helpers ---
+
+priv fn apply_value_patch(base: Value, path: [Value], new_val: Value) -> Value {
+    if path.is_empty() {
+        return new_val.clone()
+    }
+    let head: Value = path[0].clone()
+    let rest: [Value] = path[1u64..path.len]
+    let obj: Value = match base {
+        .Object(_) => base.clone(),
+        _ => Value.empty_object(),
+    }
+    let existing: Value = obj.object_get(head) ?? Value.Undefined
+    let updated: Value = apply_value_patch(existing, rest, new_val)
+    obj.object_insert(move head, move updated)
+    obj
+}
+
+/// Computes effective `input` value taking all active `with input...` overrides into account.
+priv fn effective_input(prog: Program, st: EvalState) -> Value {
+    let cur: Value = prog.input.clone()
+    for i in 0u64..st.with_stack.len() {
+        if st.with_stack[i].root == "input" {
+            cur = apply_value_patch(cur, st.with_stack[i].path.view_of(), st.with_stack[i].value)
+        }
+    }
+    cur
+}
+
+/// Checks if a `data.<segs...>` path is directly overridden or prefixed by a `with data...` override.
+/// Returns `.Some(val)` if the path (or an ancestor prefix of it) is directly replaced by a `with` override.
+priv fn lookup_data_with_override(st: EvalState, segs: [str]) -> Option<Value> {
+    let i: u64 = st.with_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.with_stack[i].root != "data" { continue }
+        let opath: [Value] = st.with_stack[i].path.view_of()
+        if opath.len <= segs.len {
+            let matches: bool = for j in 0u64..opath.len {
+                match opath[j] {
+                    .String(s) => {
+                        if s != segs[j] { break false }
+                    },
+                    _ => break false,
+                }
+            } else {
+                true
+            }
+            if matches {
+                // Found exact or ancestor override! Walk remaining segments into override value.
+                let cur: Value = st.with_stack[i].value.clone()
+                let ok: bool = for j in opath.len..segs.len {
+                    if cur.object_get_str(segs[j]) is .Some(next) {
+                        cur = move next
+                    } else {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                return if ok { .Some(move cur) } else { .Some(Value.Undefined) }
+            }
+        }
+    }
+    .None
+}
+
+/// Applies any deeper `with data.<segs...>.<subpath> as val` overrides onto a materialized object at `segs`.
+priv fn apply_deeper_data_overrides(st: EvalState, segs: [str], move base: Value) -> Value {
+    let cur: Value = move base
+    for i in 0u64..st.with_stack.len() {
+        if st.with_stack[i].root != "data" { continue }
+        let opath: [Value] = st.with_stack[i].path.view_of()
+        if opath.len > segs.len {
+            let matches: bool = for j in 0u64..segs.len {
+                match opath[j] {
+                    .String(s) => {
+                        if s != segs[j] { break false }
+                    },
+                    _ => break false,
+                }
+            } else {
+                true
+            }
+            if matches {
+                let tail: [Value] = opath[segs.len..opath.len]
+                cur = apply_value_patch(cur, tail, st.with_stack[i].value)
+            }
+        }
+    }
+    cur
+}
+
+/// Checks if a function call path (e.g. `["data", "pkg", "f"]` or `["regex", "match"]`) has a `with` mock.
+priv fn lookup_func_with_override(st: EvalState, full_path: [str]) -> Option<(Value, Option<Vec<str>>)> {
+    let i: u64 = st.with_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if full_path.is_empty() { continue }
+        if st.with_stack[i].root != full_path[0] { continue }
+        let opath: [Value] = st.with_stack[i].path.view_of()
+        if opath.len + 1u64 != full_path.len { continue }
+        let matches: bool = for j in 0u64..opath.len {
+            match opath[j] {
+                .String(s) => {
+                    if s != full_path[j + 1u64] { break false }
+                },
+                _ => break false,
+            }
+        } else {
+            true
+        }
+        if matches {
+            return .Some((st.with_stack[i].value.clone(), st.with_stack[i].func_target.clone()))
+        }
+    }
+    .None
+}
+
+// --- Structural Pattern & Bidirectional Unification ---
+
+/// Returns `true` if `expr` contains at least one unbound variable or wildcard `_`.
+priv fn expr_has_unbound(prog: Program, mod_idx: Option<u64>, env: Env, expr: Expr) -> bool {
+    match expr {
+        .Wildcard { .. } => true,
+        .Var { name, .. } => is_unbound_local_var(prog, mod_idx, env, name),
+        .Array { items, .. } => {
+            for i in 0u64..items.len() {
+                if expr_has_unbound(prog, mod_idx, env, items[i]) { return true }
+            }
+            false
+        },
+        .Object { entries, .. } => {
+            for i in 0u64..entries.len() {
+                if expr_has_unbound(prog, mod_idx, env, entries[i].1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Unifies a pattern expression (var, wildcard, literal, array, object, or evaluatable expr)
+/// against a concrete `Value`. If `force_local` is true (e.g. `:=` or `some ... in`), bare
+/// identifiers bind as fresh locals rather than checking outer/package rules.
+priv fn unify_pattern_val(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    pat: Expr,
+    val: Value,
+    env: Env,
+    force_local: bool,
+) -> Vec<Env> fails { RegoError } {
+    if val.is_undefined() {
+        return Vec.new()
+    }
+    match pat {
+        .Wildcard { .. } => {
+            let out: Vec<Env> = Vec.with_capacity(1u64)
+            out.push(env.clone())
+            out
+        },
+        .Var { name, .. } => {
+            if force_local {
+                let next: Env = env.clone()
+                next.declare(name)
+                next.bind(name, val.clone())
+                let out: Vec<Env> = Vec.with_capacity(1u64)
+                out.push(move next)
+                return out
+            }
+            if env.get(name) is .Some(bound) {
+                if value_cmp(bound, val) is .Equal {
+                    let out: Vec<Env> = Vec.with_capacity(1u64)
+                    out.push(env.clone())
+                    return out
+                }
+                return Vec.new()
+            }
+            if is_unbound_local_var(prog, mod_idx, env, name) {
+                let next: Env = env.clone()
+                next.bind(name, val.clone())
+                let out: Vec<Env> = Vec.with_capacity(1u64)
+                out.push(move next)
+                return out
+            }
+            // Otherwise evaluate var (e.g. rule/import/input) and compare
+            let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, pat, env)?
+            let out: Vec<Env> = Vec.new()
+            for pair in move sols {
+                if value_cmp(pair.1, val) is .Equal {
+                    out.push(pair.0)
+                }
+            }
+            out
+        },
+        .Literal { value, .. } => {
+            if value_cmp(value, val) is .Equal {
+                let out: Vec<Env> = Vec.with_capacity(1u64)
+                out.push(env.clone())
+                out
+            } else {
+                Vec.new()
+            }
+        },
+        .Array { items, .. } => {
+            match val {
+                .Array(vitems) => {
+                    if items.len() != vitems.len() { return Vec.new() }
+                    let envs: Vec<Env> = Vec.with_capacity(1u64)
+                    envs.push(env.clone())
+                    for i in 0u64..items.len() {
+                        let next_envs: Vec<Env> = Vec.new()
+                        for ei in 0u64..envs.len() {
+                            let step: Vec<Env> = unify_pattern_val(prog, mod_idx, mut st, items[i], vitems[i], envs[ei], force_local)?
+                            for s in move step { next_envs.push(move s) }
+                        }
+                        envs = move next_envs
+                        if envs.is_empty() { return envs }
+                    }
+                    envs
+                },
+                _ => Vec.new(),
+            }
+        },
+        .Object { entries, .. } => {
+            match val {
+                .Object(ventries) => {
+                    if entries.len() != ventries.len() { return Vec.new() }
+                    let envs: Vec<Env> = Vec.with_capacity(1u64)
+                    envs.push(env.clone())
+                    for i in 0u64..entries.len() {
+                        let next_envs: Vec<Env> = Vec.new()
+                        for ei in 0u64..envs.len() {
+                            let ksols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, entries[i].0, envs[ei])?
+                            for kpair in move ksols {
+                                if val.object_get(kpair.1) is .Some(target_v) {
+                                    let step: Vec<Env> = unify_pattern_val(prog, mod_idx, mut st, entries[i].1, target_v, kpair.0, force_local)?
+                                    for s in move step { next_envs.push(move s) }
+                                }
+                            }
+                        }
+                        envs = move next_envs
+                        if envs.is_empty() { return envs }
+                    }
+                    envs
+                },
+                _ => Vec.new(),
+            }
+        },
+        other => {
+            let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, other, env)?
+            let out: Vec<Env> = Vec.new()
+            for pair in move sols {
+                if value_cmp(pair.1, val) is .Equal {
+                    out.push(pair.0)
+                }
+            }
+            out
+        },
+    }
+}
+
+/// Bidirectional unification for `lhs = rhs`.
+priv fn unify_exprs(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    lhs: Expr,
+    rhs: Expr,
+    env: Env,
+) -> Vec<Env> fails { RegoError } {
+    // Structural Array = Array (handles `[1, x] = [y, 2]`)
+    match (lhs, rhs) {
+        (.Array { items: li, .. }, .Array { items: ri, .. }) => {
+            if li.len() != ri.len() { return Vec.new() }
+            let envs: Vec<Env> = Vec.with_capacity(1u64)
+            envs.push(env.clone())
+            for i in 0u64..li.len() {
+                let next_envs: Vec<Env> = Vec.new()
+                for ei in 0u64..envs.len() {
+                    let step: Vec<Env> = unify_exprs(prog, mod_idx, mut st, li[i], ri[i], envs[ei])?
+                    for s in move step { next_envs.push(move s) }
+                }
+                envs = move next_envs
+                if envs.is_empty() { return envs }
+            }
+            return envs
+        },
+        (.Object { entries: le, .. }, .Object { entries: re, .. }) => {
+            if le.len() != re.len() { return Vec.new() }
+            let envs: Vec<Env> = Vec.with_capacity(1u64)
+            envs.push(env.clone())
+            for i in 0u64..le.len() {
+                let next_envs: Vec<Env> = Vec.new()
+                for ei in 0u64..envs.len() {
+                    let lk_sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, le[i].0, envs[ei])?
+                    for lk_pair in move lk_sols {
+                        // Find matching key in rhs entries
+                        for j in 0u64..re.len() {
+                            let rk_sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, re[j].0, lk_pair.0)?
+                            for rk_pair in move rk_sols {
+                                if value_cmp(lk_pair.1, rk_pair.1) is .Equal {
+                                    let step: Vec<Env> = unify_exprs(prog, mod_idx, mut st, le[i].1, re[j].1, rk_pair.0)?
+                                    for s in move step { next_envs.push(move s) }
+                                }
+                            }
+                        }
+                    }
+                }
+                envs = move next_envs
+                if envs.is_empty() { return envs }
+            }
+            return envs
+        },
+        _ => {},
+    }
+
+    // Wildcard cases
+    if lhs is .Wildcard { .. } {
+        let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, rhs, env)?
+        let out: Vec<Env> = Vec.with_capacity(sols.len())
+        for pair in move sols { out.push(pair.0) }
+        return out
+    }
+    if rhs is .Wildcard { .. } {
+        let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, lhs, env)?
+        let out: Vec<Env> = Vec.with_capacity(sols.len())
+        for pair in move sols { out.push(pair.0) }
+        return out
+    }
+
+    // Left has unbound pattern variables, right evaluates to values
+    let lhs_unb: bool = expr_has_unbound(prog, mod_idx, env, lhs)
+    let rhs_unb: bool = expr_has_unbound(prog, mod_idx, env, rhs)
+
+    if lhs_unb && !rhs_unb {
+        let rsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, rhs, env)?
+        let out: Vec<Env> = Vec.new()
+        for rpair in move rsols {
+            let step: Vec<Env> = unify_pattern_val(prog, mod_idx, mut st, lhs, rpair.1, rpair.0, false)?
+            for s in move step { out.push(move s) }
+        }
+        return out
+    }
+    if rhs_unb && !lhs_unb {
+        let lsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, lhs, env)?
+        let out: Vec<Env> = Vec.new()
+        for lpair in move lsols {
+            let step: Vec<Env> = unify_pattern_val(prog, mod_idx, mut st, rhs, lpair.1, lpair.0, false)?
+            for s in move step { out.push(move s) }
+        }
+        return out
+    }
+    if lhs_unb && rhs_unb {
+        // Both sides have unbound vars (e.g. `x = x`) — cannot ground an unbound var from another unbound var
+        return Vec.new()
+    }
+
+    // Both sides ground/evaluatable: evaluate both and compare
+    let lsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, lhs, env)?
+    let out: Vec<Env> = Vec.new()
+    for lpair in move lsols {
+        let rsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, rhs, lpair.0)?
+        for rpair in move rsols {
+            if value_cmp(lpair.1, rpair.1) is .Equal {
+                out.push(rpair.0)
+            }
+        }
+    }
+    out
+}
+
+// --- Rule, Package & Function Evaluation ---
+
+/// Evaluates an `else` chain sequentially, returning the first defined value or `Value.Undefined`.
+priv fn eval_else_chain(
+    prog: Program,
+    mod_idx: u64,
+    mut st: EvalState,
+    chain: ElseBranch,
+    init_env: Env,
+    rule_label: str,
+) -> Value fails { RegoError } {
+    let envs: Vec<Env> = eval_stmts(prog, .Some(mod_idx), mut st, chain.body.view_of(), init_env)?
+    let result: Value = Value.Undefined
+    for i in 0u64..envs.len() {
+        let vals: Vec<(Env, Value)> = match chain.value {
+            .Some(ve) => eval_expr_all(prog, .Some(mod_idx), mut st, ve, envs[i])?,
+            .None => {
+                let single: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                single.push((envs[i].clone(), Value.Bool(true)))
+                single
+            },
+        }
+        for vpair in move vals {
+            if result.is_undefined() {
+                result = vpair.1
+            } else if !(value_cmp(result, vpair.1) is .Equal) {
+                fail RegoError.conflict(rule_label)
+            }
+        }
+    }
+    if result.is_defined() {
+        return result
+    }
+    if chain.next is .Some(nxt) {
+        return eval_else_chain(prog, mod_idx, mut st, nxt.view(), init_env, rule_label)?
+    }
+    Value.Undefined
+}
+
+/// Inserts a value at a nested `ref_tail` path inside a virtual object, checking leaf conflicts.
+priv fn insert_ref_tail(
+    mut obj: Value,
+    tail_vals: [Value],
+    move leaf: Value,
+    rule_label: str,
+) fails { RegoError } {
+    if tail_vals.is_empty() {
+        return
+    }
+    if tail_vals.len == 1u64 {
+        if obj.object_get(tail_vals[0]) is .Some(existing) {
+            if !(value_cmp(existing, leaf) is .Equal) {
+                fail RegoError.conflict(rule_label)
+            }
+            return
+        }
+        obj.object_insert(tail_vals[0].clone(), move leaf)
+        return
+    }
+    let child: Value = obj.object_get(tail_vals[0]) ?? Value.empty_object()
+    if !(child is .Object(_)) {
+        fail RegoError.conflict(rule_label)
+    }
+    insert_ref_tail(mut child, tail_vals[1u64..tail_vals.len], move leaf, rule_label)?
+    obj.object_insert(tail_vals[0].clone(), move child)
+}
+
+/// Inserts a set element at a nested `ref_tail` path inside a virtual object.
+priv fn insert_ref_tail_set(
+    mut obj: Value,
+    tail_vals: [Value],
+    move elem: Value,
+    rule_label: str,
+) fails { RegoError } {
+    if tail_vals.is_empty() { return }
+    if tail_vals.len == 1u64 {
+        let s: Value = obj.object_get(tail_vals[0]) ?? Value.empty_set()
+        if !(s is .Set(_)) { fail RegoError.conflict(rule_label) }
+        s.set_insert(move elem)
+        obj.object_insert(tail_vals[0].clone(), move s)
+        return
+    }
+    let child: Value = obj.object_get(tail_vals[0]) ?? Value.empty_object()
+    if !(child is .Object(_)) { fail RegoError.conflict(rule_label) }
+    insert_ref_tail_set(mut child, tail_vals[1u64..tail_vals.len], move elem, rule_label)?
+    obj.object_insert(tail_vals[0].clone(), move child)
+}
+
+/// Evaluates `ref_tail` segments in `env` into concrete `Vec<Value>` keys.
+priv fn eval_ref_tail_keys(
+    prog: Program,
+    mod_idx: u64,
+    mut st: EvalState,
+    ref_tail: [RefKey],
+    env: Env,
+) -> Vec<(Env, Vec<Value>)> fails { RegoError } {
+    let cur: Vec<(Env, Vec<Value>)> = Vec.with_capacity(1u64)
+    cur.push((env.clone(), Vec.with_capacity(ref_tail.len)))
+    for i in 0u64..ref_tail.len {
+        let next: Vec<(Env, Vec<Value>)> = Vec.new()
+        match ref_tail[i] {
+            .Dot { name, .. } => {
+                for pair in move cur {
+                    let ks: Vec<Value> = pair.1
+                    ks.push(Value.String(name.clone()))
+                    next.push((pair.0, move ks))
+                }
+            },
+            .Index { expr, .. } => {
+                for pair in move cur {
+                    let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mod_idx), mut st, expr.view(), pair.0)?
+                    for kpair in move ksols {
+                        let ks: Vec<Value> = pair.1.clone()
+                        ks.push(kpair.1)
+                        next.push((kpair.0, move ks))
+                    }
+                }
+            },
+        }
+        cur = move next
+        if cur.is_empty() { return cur }
+    }
+    cur
+}
+
+/// Evaluates a single rule named `rule_name` in package `pkg` (with memoization & cycle detection).
+priv fn eval_rule_in_pkg(
+    prog: Program,
+    mut st: EvalState,
+    pkg: [str],
+    rule_name: str,
+) -> Value fails { RegoError } {
+    // Check `with data.<pkg>.<rule_name>` override FIRST!
+    let full_segs: Vec<str> = Vec.with_capacity(pkg.len + 1u64)
+    for i in 0u64..pkg.len { full_segs.push(pkg[i].clone()) }
+    full_segs.push(rule_name.clone())
+    if lookup_data_with_override(st, full_segs.view_of()) is .Some(ov) {
+        return ov
+    }
+
+    let pkg_str: str = join_pkg_path(pkg)
+    let full_key: str = if pkg_str.is_empty() {
+        "data.${rule_name}"
+    } else {
+        "data.${pkg_str}.${rule_name}"
+    }
+
+    // Memoization cache (active only when `with_stack` is empty to prevent `with` state leakage!)
+    let use_memo: bool = st.with_stack.is_empty()
+    if use_memo {
+        if st.memo.lookup(full_key) is .Some(cached) {
+            return cached
+        }
+    }
+
+    // Recursion detection
+    for i in 0u64..st.active_rules.len() {
+        if st.active_rules[i] == full_key {
+            fail RegoError.recursion(full_key)
+        }
+    }
+    state_enter(mut st)?
+    st.active_rules.push(full_key.clone())
+
+    let eval_res: Result<Value, RegoError> = try {
+        eval_rule_in_pkg_body(prog, mut st, pkg, rule_name, full_key)?
+    }
+
+    let _ = st.active_rules.pop() ?? ""
+    state_leave(mut st)
+
+    let val: Value = match eval_res {
+        .Ok(v) => move v,
+        .Err(e) => fail e,
+    }
+
+    let final_val: Value = apply_deeper_data_overrides(st, full_segs.view_of(), move val)
+    if use_memo {
+        st.memo.insert(move full_key, final_val.clone())
+    }
+    final_val
+}
+
+priv fn eval_rule_in_pkg_body(
+    prog: Program,
+    mut st: EvalState,
+    pkg: [str],
+    rule_name: str,
+    full_key: str,
+) -> Value fails { RegoError } {
+    // Classify all rules matching `rule_name` in `pkg`
+    let has_complete: bool = false
+    let has_partial_set: bool = false
+    let has_partial_obj: bool = false
+    let has_ref_head: bool = false
+    let has_default: bool = false
+
+    for mi in 0u64..prog.modules.len() {
+        if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+        for ri in 0u64..prog.modules[mi].rules.len() {
+            match prog.modules[mi].rules[ri] {
+                .Default { path, .. } => {
+                    if !path.is_empty() && path[0] == rule_name {
+                        has_default = true
+                        if path.len() > 1u64 { has_ref_head = true }
+                    }
+                },
+                .Complete { name, ref_tail, .. } => {
+                    if name == rule_name {
+                        has_complete = true
+                        if !ref_tail.is_empty() { has_ref_head = true }
+                    }
+                },
+                .PartialSet { name, ref_tail, .. } => {
+                    if name == rule_name {
+                        has_partial_set = true
+                        if !ref_tail.is_empty() { has_ref_head = true }
+                    }
+                },
+                .PartialObject { name, ref_tail, .. } => {
+                    if name == rule_name {
+                        has_partial_obj = true
+                        if !ref_tail.is_empty() { has_ref_head = true }
+                    }
+                },
+                .Function { .. } => {},
+            }
+        }
+    }
+
+    // Case 1: Ref-head rules (`a.b.c := v`, `a.b contains x`, `a.b[k] := v`)
+    if has_ref_head {
+        let obj: Value = Value.empty_object()
+        for mi in 0u64..prog.modules.len() {
+            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+            for ri in 0u64..prog.modules[mi].rules.len() {
+                match prog.modules[mi].rules[ri] {
+                    .Complete { name, ref_tail, value, body, else_branch, .. } => {
+                        if name != rule_name || ref_tail.is_empty() { continue }
+                        let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
+                        let produced: bool = false
+                        for ei in 0u64..envs.len() {
+                            let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), envs[ei])?
+                            for tpair in move tail_sols {
+                                let vsols: Vec<(Env, Value)> = match value {
+                                    .Some(ve) => eval_expr_all(prog, .Some(mi), mut st, ve, tpair.0)?,
+                                    .None => {
+                                        let s: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                                        s.push((tpair.0.clone(), Value.Bool(true)))
+                                        s
+                                    },
+                                }
+                                for vpair in move vsols {
+                                    produced = true
+                                    insert_ref_tail(mut obj, tpair.1.view_of(), vpair.1, full_key)?
+                                }
+                            }
+                        }
+                        if !produced {
+                            if else_branch is .Some(eb) {
+                                let ev: Value = eval_else_chain(prog, mi, mut st, eb.view(), Env.new(), full_key)?
+                                if ev.is_defined() {
+                                    let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), Env.new())?
+                                    for tpair in move tail_sols {
+                                        insert_ref_tail(mut obj, tpair.1.view_of(), ev.clone(), full_key)?
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .PartialSet { name, ref_tail, key, body, .. } => {
+                        if name != rule_name || ref_tail.is_empty() { continue }
+                        let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
+                        for ei in 0u64..envs.len() {
+                            let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), envs[ei])?
+                            for tpair in move tail_sols {
+                                let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, key, tpair.0)?
+                                for kpair in move ksols {
+                                    insert_ref_tail_set(mut obj, tpair.1.view_of(), kpair.1, full_key)?
+                                }
+                            }
+                        }
+                    },
+                    .PartialObject { name, ref_tail, key, value, body, .. } => {
+                        if name != rule_name || ref_tail.is_empty() { continue }
+                        let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
+                        for ei in 0u64..envs.len() {
+                            let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), envs[ei])?
+                            for tpair in move tail_sols {
+                                let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, key, tpair.0)?
+                                for kpair in move ksols {
+                                    let vsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, value, kpair.0)?
+                                    for vpair in move vsols {
+                                        let full_tail: Vec<Value> = tpair.1.clone()
+                                        full_tail.push(kpair.1.clone())
+                                        insert_ref_tail(mut obj, full_tail.view_of(), vpair.1, full_key)?
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        // Apply ref-head defaults if leaf path wasn't produced
+        for mi in 0u64..prog.modules.len() {
+            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+            for ri in 0u64..prog.modules[mi].rules.len() {
+                if prog.modules[mi].rules[ri] is .Default { path, value, .. } {
+                    if path.len() > 1u64 && path[0] == rule_name {
+                        let tail_vals: Vec<Value> = Vec.with_capacity(path.len() - 1u64)
+                        for j in 1u64..path.len() { tail_vals.push(Value.String(path[j].clone())) }
+                        let existing: Value = object_get_path(obj, tail_vals.view_of(), Value.Undefined)
+                        if existing.is_undefined() {
+                            let dsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, value, Env.new())?
+                            if !dsols.is_empty() {
+                                insert_ref_tail(mut obj, tail_vals.view_of(), dsols[0].1.clone(), full_key)?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return obj
+    }
+
+    // Case 2: Partial Set Rule (`roles contains r if ...` or `roles[r] { ... }`)
+    if has_partial_set && !has_complete && !has_partial_obj {
+        let items: Vec<Value> = Vec.new()
+        for mi in 0u64..prog.modules.len() {
+            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+            for ri in 0u64..prog.modules[mi].rules.len() {
+                if prog.modules[mi].rules[ri] is .PartialSet { name, key, body, .. } {
+                    if name != rule_name { continue }
+                    let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
+                    for ei in 0u64..envs.len() {
+                        let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, key, envs[ei])?
+                        for kpair in move ksols {
+                            items.push(kpair.1)
+                        }
+                    }
+                }
+            }
+        }
+        return Value.make_set(move items)
+    }
+
+    // Case 3: Partial Object Rule (`scores[k] := v if ...`)
+    if has_partial_obj && !has_complete && !has_partial_set {
+        let obj: Value = Value.empty_object()
+        for mi in 0u64..prog.modules.len() {
+            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+            for ri in 0u64..prog.modules[mi].rules.len() {
+                if prog.modules[mi].rules[ri] is .PartialObject { name, key, value, body, .. } {
+                    if name != rule_name { continue }
+                    let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
+                    for ei in 0u64..envs.len() {
+                        let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, key, envs[ei])?
+                        for kpair in move ksols {
+                            let vsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, value, kpair.0)?
+                            for vpair in move vsols {
+                                if obj.object_get(kpair.1) is .Some(existing) {
+                                    if !(value_cmp(existing, vpair.1) is .Equal) {
+                                        fail RegoError.conflict(full_key)
+                                    }
+                                } else {
+                                    obj.object_insert(kpair.1.clone(), vpair.1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return obj
+    }
+
+    // Case 4: Complete Rule (with optional `else` chains and `default`)
+    let result: Value = Value.Undefined
+    if has_complete {
+        for mi in 0u64..prog.modules.len() {
+            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+            for ri in 0u64..prog.modules[mi].rules.len() {
+                if prog.modules[mi].rules[ri] is .Complete { name, value, body, else_branch, .. } {
+                    if name != rule_name { continue }
+                    let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
+                    let rule_val: Value = Value.Undefined
+                    for ei in 0u64..envs.len() {
+                        let vsols: Vec<(Env, Value)> = match value {
+                            .Some(ve) => eval_expr_all(prog, .Some(mi), mut st, ve, envs[ei])?,
+                            .None => {
+                                let s: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                                s.push((envs[ei].clone(), Value.Bool(true)))
+                                s
+                            },
+                        }
+                        for vpair in move vsols {
+                            if rule_val.is_undefined() {
+                                rule_val = vpair.1
+                            } else if !(value_cmp(rule_val, vpair.1) is .Equal) {
+                                fail RegoError.conflict(full_key)
+                            }
+                        }
+                    }
+                    if rule_val.is_undefined() {
+                        if else_branch is .Some(eb) {
+                            rule_val = eval_else_chain(prog, mi, mut st, eb.view(), Env.new(), full_key)?
+                        }
+                    }
+                    if rule_val.is_defined() {
+                        if result.is_undefined() {
+                            result = move rule_val
+                        } else if !(value_cmp(result, rule_val) is .Equal) {
+                            fail RegoError.conflict(full_key)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if result.is_defined() {
+        return result
+    }
+
+    // Fallback to `default` rule if none of the complete bodies succeeded
+    if has_default {
+        for mi in 0u64..prog.modules.len() {
+            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+            for ri in 0u64..prog.modules[mi].rules.len() {
+                if prog.modules[mi].rules[ri] is .Default { path, value, .. } {
+                    if path.len() == 1u64 && path[0] == rule_name {
+                        let dsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, value, Env.new())?
+                        if !dsols.is_empty() {
+                            return dsols[0].1.clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Value.Undefined
+}
+
+/// Materializes a virtual package object `data.<prefix...>` (merging base_data, all rules in package, and child packages).
+priv fn materialize_data_node(
+    prog: Program,
+    mut st: EvalState,
+    prefix: [str],
+) -> Value fails { RegoError } {
+    if !prefix.is_empty() {
+        if lookup_data_with_override(st, prefix) is .Some(ov) {
+            return ov
+        }
+    }
+
+    // Start from base_data at `prefix` (if object)
+    let obj: Value = match lookup_base_data_str(prog.base_data, prefix) {
+        .Some(v) => {
+            if v is .Object(_) {
+                v
+            } else if !has_package_or_prefix(prog, prefix) {
+                return apply_deeper_data_overrides(st, prefix, move v)
+            } else {
+                Value.empty_object()
+            }
+        },
+        .None => Value.empty_object(),
+    }
+
+    // Collect distinct rule names directly in package `prefix`
+    let seen_rules: Vec<str> = Vec.new()
+    let child_pkgs: Vec<str> = Vec.new()
+
+    for mi in 0u64..prog.modules.len() {
+        let mp: [str] = prog.modules[mi].package_path.view_of()
+        if pkg_matches_parts(mp, prefix) {
+            for ri in 0u64..prog.modules[mi].rules.len() {
+                match prog.modules[mi].rules[ri] {
+                    .Function { .. } => {},
+                    other => {
+                        let rn: str = rule_name_of(other).to_owned()
+                        if !rn.is_empty() && !vec_contains_str(seen_rules.view_of(), rn) {
+                            seen_rules.push(move rn)
+                        }
+                    },
+                }
+            }
+        } else if mp.len > prefix.len && pkg_starts_with(mp, prefix) {
+            let child_seg: str = mp[prefix.len].clone()
+            if !vec_contains_str(child_pkgs.view_of(), child_seg) {
+                child_pkgs.push(move child_seg)
+            }
+        }
+    }
+
+    for i in 0u64..seen_rules.len() {
+        let val: Value = eval_rule_in_pkg(prog, mut st, prefix, seen_rules[i])?
+        if val.is_defined() {
+            obj.object_insert_str(seen_rules[i], move val)
+        }
+    }
+
+    for i in 0u64..child_pkgs.len() {
+        let child_path: Vec<str> = Vec.with_capacity(prefix.len + 1u64)
+        for j in 0u64..prefix.len { child_path.push(prefix[j].clone()) }
+        child_path.push(child_pkgs[i].clone())
+        let child_val: Value = materialize_data_node(prog, mut st, child_path.view_of())?
+        if child_val.is_defined() {
+            obj.object_insert_str(child_pkgs[i], move child_val)
+        }
+    }
+
+    apply_deeper_data_overrides(st, prefix, move obj)
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+/// Evaluates a user-defined function in package `pkg` with concrete `args`.
+priv fn eval_user_function(
+    prog: Program,
+    mut st: EvalState,
+    pkg: [str],
+    fn_name: str,
+    args: [Value],
+) -> Value fails { RegoError } {
+    state_enter(mut st)?
+    let pkg_str: str = join_pkg_path(pkg)
+    let fn_label: str = "data.${pkg_str}.${fn_name}"
+
+    let res: Result<Value, RegoError> = try {
+        let result: Value = Value.Undefined
+        for mi in 0u64..prog.modules.len() {
+            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+            for ri in 0u64..prog.modules[mi].rules.len() {
+                if prog.modules[mi].rules[ri] is .Function { name, params, value, body, else_branch, .. } {
+                    if name != fn_name || params.len() != args.len { continue }
+                    // Unify parameters with argument values
+                    let param_envs: Vec<Env> = Vec.with_capacity(1u64)
+                    param_envs.push(Env.new())
+                    for pi in 0u64..params.len() {
+                        let next_envs: Vec<Env> = Vec.new()
+                        for ei in 0u64..param_envs.len() {
+                            let step: Vec<Env> = unify_pattern_val(prog, .Some(mi), mut st, params[pi], args[pi], param_envs[ei], false)?
+                            for s in move step { next_envs.push(move s) }
+                        }
+                        param_envs = move next_envs
+                        if param_envs.is_empty() { break }
+                    }
+                    if param_envs.is_empty() { continue }
+
+                    let clause_val: Value = Value.Undefined
+                    for ei in 0u64..param_envs.len() {
+                        let body_envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), param_envs[ei])?
+                        for bi in 0u64..body_envs.len() {
+                            let vsols: Vec<(Env, Value)> = match value {
+                                .Some(ve) => eval_expr_all(prog, .Some(mi), mut st, ve, body_envs[bi])?,
+                                .None => {
+                                    let s: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                                    s.push((body_envs[bi].clone(), Value.Bool(true)))
+                                    s
+                                },
+                            }
+                            for vpair in move vsols {
+                                if clause_val.is_undefined() {
+                                    clause_val = vpair.1
+                                } else if !(value_cmp(clause_val, vpair.1) is .Equal) {
+                                    fail RegoError.conflict(fn_label)
+                                }
+                            }
+                        }
+                        if clause_val.is_undefined() {
+                            if else_branch is .Some(eb) {
+                                clause_val = eval_else_chain(prog, mi, mut st, eb.view(), param_envs[ei], fn_label)?
+                            }
+                        }
+                    }
+                    if clause_val.is_defined() {
+                        if result.is_undefined() {
+                            result = move clause_val
+                        } else if !(value_cmp(result, clause_val) is .Equal) {
+                            fail RegoError.conflict(fn_label)
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+    state_leave(mut st)
+    match res {
+        .Ok(v) => move v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Evaluates a resolved `data.<segs...>` path (checks overrides, rules, packages, and base_data).
+priv fn resolve_data_path(
+    prog: Program,
+    mut st: EvalState,
+    segs: [str],
+) -> Value fails { RegoError } {
+    if segs.is_empty() {
+        return materialize_data_node(prog, mut st, segs)?
+    }
+    // Check `with data...` override first
+    if lookup_data_with_override(st, segs) is .Some(ov) {
+        return ov
+    }
+    // Check if any prefix `segs[0..k]` is a rule in package `segs[0..k-1]`!
+    for k in 1u64..=segs.len {
+        let pkg: [str] = segs[0u64..(k - 1u64)]
+        let rname: str = segs[k - 1u64].clone()
+        if package_has_rule(prog, pkg, rname) {
+            let rv: Value = eval_rule_in_pkg(prog, mut st, pkg, rname)?
+            if rv.is_undefined() { return Value.Undefined }
+            let cur: Value = move rv
+            for rem in k..segs.len {
+                if cur.object_get_str(segs[rem]) is .Some(next) {
+                    cur = move next
+                } else {
+                    return Value.Undefined
+                }
+            }
+            return apply_deeper_data_overrides(st, segs, move cur)
+        }
+    }
+    // Check if `segs` is a package or package prefix
+    if has_package_or_prefix(prog, segs) {
+        return materialize_data_node(prog, mut st, segs)?
+    }
+    // Otherwise look up in base_data
+    let base_val: Value = lookup_base_data_str(prog.base_data, segs) ?? Value.Undefined
+    apply_deeper_data_overrides(st, segs, move base_val)
+}
+
+// --- Reference Traversal ---
+
+/// Applies remaining `RefKey` segments to a single `(Env, Value)` pair, branching on wildcards / unbound vars.
+priv fn apply_ref_keys(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    keys: [RefKey],
+    init_env: Env,
+    move init_val: Value,
+) -> Vec<(Env, Value)> fails { RegoError } {
+    if init_val.is_undefined() { return Vec.new() }
+    let cur: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+    cur.push((init_env.clone(), init_val))
+
+    for ki in 0u64..keys.len {
+        let next: Vec<(Env, Value)> = Vec.new()
+        match keys[ki] {
+            .Dot { name, .. } => {
+                for pair in move cur {
+                    if pair.1.object_get_str(name) is .Some(v) {
+                        next.push((pair.0, move v))
+                    }
+                }
+            },
+            .Index { expr, .. } => {
+                match expr.view() {
+                    .Wildcard { .. } => {
+                        for pair in move cur {
+                            match pair.1 {
+                                .Array(xs) => {
+                                    for i in 0u64..xs.len() {
+                                        next.push((pair.0.clone(), xs[i].clone()))
+                                    }
+                                },
+                                .Set(xs) => {
+                                    for i in 0u64..xs.len() {
+                                        next.push((pair.0.clone(), xs[i].clone()))
+                                    }
+                                },
+                                .Object(entries) => {
+                                    for i in 0u64..entries.len() {
+                                        next.push((pair.0.clone(), entries[i].1.clone()))
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    .Var { name, .. } => {
+                        let var_name: str = name.clone()
+                        for pair in move cur {
+                            if is_unbound_local_var(prog, mod_idx, pair.0, var_name) {
+                                // Iterate & bind `var_name`!
+                                match pair.1 {
+                                    .Array(xs) => {
+                                        for i in 0u64..xs.len() {
+                                            let ne: Env = pair.0.clone()
+                                            ne.bind(var_name, Value.Int(i.to_i64()))
+                                            next.push((move ne, xs[i].clone()))
+                                        }
+                                    },
+                                    .Set(xs) => {
+                                        for i in 0u64..xs.len() {
+                                            let ne: Env = pair.0.clone()
+                                            ne.bind(var_name, xs[i].clone())
+                                            next.push((move ne, xs[i].clone()))
+                                        }
+                                    },
+                                    .Object(entries) => {
+                                        for i in 0u64..entries.len() {
+                                            let ne: Env = pair.0.clone()
+                                            ne.bind(var_name, entries[i].0.clone())
+                                            next.push((move ne, entries[i].1.clone()))
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            } else {
+                                let idx_sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, expr.view(), pair.0)?
+                                for ipair in move idx_sols {
+                                    push_indexed_val(mut next, ipair.0, pair.1, ipair.1)
+                                }
+                            }
+                        }
+                    },
+                    other => {
+                        for pair in move cur {
+                            let idx_sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, other, pair.0)?
+                            for ipair in move idx_sols {
+                                push_indexed_val(mut next, ipair.0, pair.1, ipair.1)
+                            }
+                        }
+                    },
+                }
+            },
+        }
+        cur = move next
+        if cur.is_empty() { return cur }
+    }
+    cur
+}
+
+priv fn push_indexed_val(mut out: Vec<(Env, Value)>, move env: Env, container: Value, idx_val: Value) {
+    match container {
+        .Array(xs) => {
+            if idx_val.as_i64() is .Some(i) {
+                if i >= 0i64 && i.to_u64() < xs.len() {
+                    out.push((move env, xs[i.to_u64()].clone()))
+                }
+            }
+        },
+        .Object(_) => {
+            if container.object_get(idx_val) is .Some(v) {
+                out.push((move env, move v))
+            }
+        },
+        .Set(_) => {
+            if container.set_contains(idx_val) {
+                out.push((move env, idx_val.clone()))
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Evaluates `Expr.Ref { base, keys }` with lazy `data.*` / import prefix resolution.
+priv fn eval_ref_all(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    base: Expr,
+    keys: [RefKey],
+    env: Env,
+) -> Vec<(Env, Value)> fails { RegoError } {
+    // Check if `base` is `data`, `input`, or an import alias pointing to `data.*` / `input.*`
+    if base is .Var { name, .. } {
+        let resolved_root: Option<Vec<str>> = if name == "data" {
+            let v: Vec<str> = Vec.with_capacity(1u64)
+            v.push("data")
+            .Some(move v)
+        } else if name == "input" {
+            let v: Vec<str> = Vec.with_capacity(1u64)
+            v.push("input")
+            .Some(move v)
+        } else if !env.has_binding(name) && !env.is_declared(name) {
+            lookup_import(prog, mod_idx, name)
+        } else {
+            .None
+        }
+
+        if resolved_root is .Some(rpath) {
+            if !rpath.is_empty() && rpath[0] == "data" {
+                // Collect leading static string keys to resolve lazily without materializing all of `data`
+                let segs: Vec<str> = Vec.new()
+                for i in 1u64..rpath.len() { segs.push(rpath[i].clone()) }
+                let consumed: u64 = 0u64
+                while consumed < keys.len {
+                    match keys[consumed] {
+                        .Dot { name: seg, .. } => {
+                            segs.push(seg.clone())
+                            consumed += 1u64
+                        },
+                        .Index { expr, .. } => {
+                            match expr.view() {
+                                .Literal { value: .String(s), .. } => {
+                                    segs.push(s.clone())
+                                    consumed += 1u64
+                                },
+                                _ => break,
+                            }
+                        },
+                    }
+                    // Stop extending static segs if we already hit a concrete rule (remaining keys index into its value)
+                    if segs.len() >= 1u64 {
+                        let pkg_part: [str] = segs.view_of()[0u64..(segs.len() - 1u64)]
+                        let rule_part: str = segs[segs.len() - 1u64].clone()
+                        if package_has_rule(prog, pkg_part, rule_part) {
+                            break
+                        }
+                    }
+                }
+                let node_val: Value = resolve_data_path(prog, mut st, segs.view_of())?
+                return apply_ref_keys(prog, mod_idx, mut st, keys[consumed..keys.len], env, move node_val)?
+            }
+            if !rpath.is_empty() && rpath[0] == "input" {
+                let inp: Value = effective_input(prog, st)
+                let cur: Value = move inp
+                for i in 1u64..rpath.len() {
+                    if cur.object_get_str(rpath[i]) is .Some(next) {
+                        cur = move next
+                    } else {
+                        return Vec.new()
+                    }
+                }
+                return apply_ref_keys(prog, mod_idx, mut st, keys, env, move cur)?
+            }
+        }
+    }
+
+    // General case: evaluate `base`, then apply `keys`
+    let base_sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, base, env)?
+    let out: Vec<(Env, Value)> = Vec.new()
+    for pair in move base_sols {
+        let step: Vec<(Env, Value)> = apply_ref_keys(prog, mod_idx, mut st, keys, pair.0, move pair.1)?
+        for sp in move step { out.push(move sp) }
+    }
+    out
+}
+
+// --- Call Resolution & Evaluation ---
+
+priv fn eval_arg_list(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    args: [Expr],
+    init_env: Env,
+) -> Vec<(Env, Vec<Value>)> fails { RegoError } {
+    let cur: Vec<(Env, Vec<Value>)> = Vec.with_capacity(1u64)
+    cur.push((init_env.clone(), Vec.with_capacity(args.len)))
+    for i in 0u64..args.len {
+        let next: Vec<(Env, Vec<Value>)> = Vec.new()
+        for pair in move cur {
+            let asols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, args[i], pair.0)?
+            for apair in move asols {
+                let vals: Vec<Value> = pair.1.clone()
+                vals.push(apair.1)
+                next.push((apair.0, move vals))
+            }
+        }
+        cur = move next
+        if cur.is_empty() { return cur }
+    }
+    cur
+}
+
+priv fn dispatch_call_values(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    path: [str],
+    arg_vals: [Value],
+) -> Value fails { RegoError } {
+    // 1. Check `with` function mock on raw call path
+    if lookup_func_with_override(st, path) is .Some(ov) {
+        if ov.1 is .Some(target_path) {
+            return dispatch_call_values(prog, mod_idx, mut st, target_path.view_of(), arg_vals)?
+        }
+        return ov.0
+    }
+
+    // 2. Check `with` function mock on current-package qualified path `data.<pkg>.<name>`
+    if path.len == 1u64 {
+        if mod_idx is .Some(mi) {
+            if mi < prog.modules.len() {
+                let qual: Vec<str> = Vec.with_capacity(prog.modules[mi].package_path.len() + 2u64)
+                qual.push("data")
+                for i in 0u64..prog.modules[mi].package_path.len() {
+                    qual.push(prog.modules[mi].package_path[i].clone())
+                }
+                qual.push(path[0].clone())
+                if lookup_func_with_override(st, qual.view_of()) is .Some(ov) {
+                    if ov.1 is .Some(target_path) {
+                        return dispatch_call_values(prog, mod_idx, mut st, target_path.view_of(), arg_vals)?
+                    }
+                    return ov.0
+                }
+            }
+        }
+    }
+
+    // 3. Explicit `data.<pkg...>.<fn>` user function call
+    if path.len >= 2u64 && path[0] == "data" {
+        let pkg: [str] = path[1u64..(path.len - 1u64)]
+        let fn_name: str = path[path.len - 1u64].clone()
+        if package_has_function(prog, pkg, fn_name, arg_vals.len) {
+            return eval_user_function(prog, mut st, pkg, fn_name, arg_vals)?
+        }
+    }
+
+    // 4. Import-aliased user function call (e.g. `import data.helpers; helpers.my_fn(x)` or `import data.helpers.my_fn; my_fn(x)`)
+    if !path.is_empty() {
+        if lookup_import(prog, mod_idx, path[0]) is .Some(imp) {
+            if !imp.is_empty() && imp[0] == "data" {
+                let expanded: Vec<str> = imp
+                for i in 1u64..path.len { expanded.push(path[i].clone()) }
+                if expanded.len() >= 2u64 {
+                    if lookup_func_with_override(st, expanded.view_of()) is .Some(ov) {
+                        if ov.1 is .Some(target_path) {
+                            return dispatch_call_values(prog, mod_idx, mut st, target_path.view_of(), arg_vals)?
+                        }
+                        return ov.0
+                    }
+                    let pkg: [str] = expanded.view_of()[1u64..(expanded.len() - 1u64)]
+                    let fn_name: str = expanded[expanded.len() - 1u64].clone()
+                    if package_has_function(prog, pkg, fn_name, arg_vals.len) {
+                        return eval_user_function(prog, mut st, pkg, fn_name, arg_vals)?
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Same-package user function call
+    if path.len == 1u64 {
+        if mod_idx is .Some(mi) {
+            if mi < prog.modules.len() {
+                let pkg: [str] = prog.modules[mi].package_path.view_of()
+                if package_has_function(prog, pkg, path[0], arg_vals.len) {
+                    return eval_user_function(prog, mut st, pkg, path[0], arg_vals)?
+                }
+            }
+        }
+    }
+
+    // 6. Standard OPA built-in function
+    let full_name: str = join_pkg_path(path)
+    if is_builtin(full_name) {
+        return eval_builtin(full_name, arg_vals)
+    }
+
+    Value.Undefined
+}
+
+// --- Core Expression Evaluator ---
+
+/// Evaluates an expression in `env`, yielding all satisfying `(updated_env, value)` pairs.
+pub fn eval_expr_all(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    expr: Expr,
+    env: Env,
+) -> Vec<(Env, Value)> fails { RegoError } {
+    state_enter(mut st)?
+    let res: Result<Vec<(Env, Value)>, RegoError> = try {
+        eval_expr_inner(prog, mod_idx, mut st, expr, env)?
+    }
+    state_leave(mut st)
+    match res {
+        .Ok(v) => move v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn eval_expr_inner(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    expr: Expr,
+    env: Env,
+) -> Vec<(Env, Value)> fails { RegoError } {
+    match expr {
+        .Literal { value, .. } => {
+            let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+            out.push((env.clone(), value.clone()))
+            out
+        },
+        .Wildcard { .. } => Vec.new(),
+        .Var { name, .. } => {
+            if name == "input" {
+                let v: Value = effective_input(prog, st)
+                if v.is_undefined() { return Vec.new() }
+                let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                out.push((env.clone(), move v))
+                return out
+            }
+            if name == "data" {
+                let empty: Vec<str> = Vec.new()
+                let v: Value = materialize_data_node(prog, mut st, empty.view_of())?
+                let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                out.push((env.clone(), move v))
+                return out
+            }
+            if env.get(name) is .Some(v) {
+                let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                out.push((env.clone(), move v))
+                return out
+            }
+            if env.is_declared(name) {
+                return Vec.new()
+            }
+            if lookup_import(prog, mod_idx, name) is .Some(imp) {
+                if !imp.is_empty() && imp[0] == "data" {
+                    let v: Value = resolve_data_path(prog, mut st, imp.view_of()[1u64..imp.len()])?
+                    if v.is_undefined() { return Vec.new() }
+                    let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                    out.push((env.clone(), move v))
+                    return out
+                }
+                if !imp.is_empty() && imp[0] == "input" {
+                    let cur: Value = effective_input(prog, st)
+                    for i in 1u64..imp.len() {
+                        if cur.object_get_str(imp[i]) is .Some(next) {
+                            cur = move next
+                        } else {
+                            return Vec.new()
+                        }
+                    }
+                    if cur.is_undefined() { return Vec.new() }
+                    let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                    out.push((env.clone(), move cur))
+                    return out
+                }
+            }
+            if mod_idx is .Some(mi) {
+                if mi < prog.modules.len() {
+                    let pkg: [str] = prog.modules[mi].package_path.view_of()
+                    if package_has_rule(prog, pkg, name) {
+                        let v: Value = eval_rule_in_pkg(prog, mut st, pkg, name)?
+                        if v.is_undefined() { return Vec.new() }
+                        let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                        out.push((env.clone(), move v))
+                        return out
+                    }
+                    let full: Vec<str> = prog.modules[mi].package_path.clone()
+                    full.push(name.clone())
+                    let v: Value = resolve_data_path(prog, mut st, full.view_of())?
+                    if v.is_defined() {
+                        let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                        out.push((env.clone(), move v))
+                        return out
+                    }
+                }
+            }
+            Vec.new()
+        },
+        .Ref { base, keys, .. } => {
+            eval_ref_all(prog, mod_idx, mut st, base.view(), keys.view_of(), env)?
+        },
+        .Array { items, .. } => {
+            let acc: Vec<(Env, Vec<Value>)> = eval_arg_list(prog, mod_idx, mut st, items.view_of(), env)?
+            let out: Vec<(Env, Value)> = Vec.with_capacity(acc.len())
+            for pair in move acc {
+                out.push((pair.0, Value.Array(pair.1)))
+            }
+            out
+        },
+        .Set { items, .. } => {
+            let acc: Vec<(Env, Vec<Value>)> = eval_arg_list(prog, mod_idx, mut st, items.view_of(), env)?
+            let out: Vec<(Env, Value)> = Vec.with_capacity(acc.len())
+            for pair in move acc {
+                out.push((pair.0, Value.make_set(pair.1)))
+            }
+            out
+        },
+        .Object { entries, .. } => {
+            let cur: Vec<(Env, Vec<(Value, Value)>)> = Vec.with_capacity(1u64)
+            cur.push((env.clone(), Vec.with_capacity(entries.len())))
+            for i in 0u64..entries.len() {
+                let next: Vec<(Env, Vec<(Value, Value)>)> = Vec.new()
+                for pair in move cur {
+                    let ksols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, entries[i].0, pair.0)?
+                    for kpair in move ksols {
+                        let vsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, entries[i].1, kpair.0)?
+                        for vpair in move vsols {
+                            let es: Vec<(Value, Value)> = pair.1.clone()
+                            es.push((kpair.1.clone(), vpair.1))
+                            next.push((vpair.0, move es))
+                        }
+                    }
+                }
+                cur = move next
+                if cur.is_empty() { return Vec.new() }
+            }
+            let out: Vec<(Env, Value)> = Vec.with_capacity(cur.len())
+            for pair in move cur {
+                out.push((pair.0, Value.make_object(pair.1)))
+            }
+            out
+        },
+        .ArrayComp { term, body, .. } => {
+            let envs: Vec<Env> = eval_stmts(prog, mod_idx, mut st, body.view_of(), env)?
+            let items: Vec<Value> = Vec.with_capacity(envs.len())
+            for i in 0u64..envs.len() {
+                let tsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, term.view(), envs[i])?
+                for tpair in move tsols {
+                    items.push(tpair.1)
+                }
+            }
+            let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+            out.push((env.clone(), Value.Array(move items)))
+            out
+        },
+        .SetComp { term, body, .. } => {
+            let envs: Vec<Env> = eval_stmts(prog, mod_idx, mut st, body.view_of(), env)?
+            let items: Vec<Value> = Vec.with_capacity(envs.len())
+            for i in 0u64..envs.len() {
+                let tsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, term.view(), envs[i])?
+                for tpair in move tsols {
+                    items.push(tpair.1)
+                }
+            }
+            let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+            out.push((env.clone(), Value.make_set(move items)))
+            out
+        },
+        .ObjectComp { key, val, body, .. } => {
+            let envs: Vec<Env> = eval_stmts(prog, mod_idx, mut st, body.view_of(), env)?
+            let obj: Value = Value.empty_object()
+            for i in 0u64..envs.len() {
+                let ksols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, key.view(), envs[i])?
+                for kpair in move ksols {
+                    let vsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, val.view(), kpair.0)?
+                    for vpair in move vsols {
+                        if obj.object_get(kpair.1) is .Some(existing) {
+                            if !(value_cmp(existing, vpair.1) is .Equal) {
+                                fail RegoError.conflict("object comprehension")
+                            }
+                        } else {
+                            obj.object_insert(kpair.1.clone(), vpair.1)
+                        }
+                    }
+                }
+            }
+            let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+            out.push((env.clone(), move obj))
+            out
+        },
+        .Call { path, args, .. } => {
+            let arg_sols: Vec<(Env, Vec<Value>)> = eval_arg_list(prog, mod_idx, mut st, args.view_of(), env)?
+            let out: Vec<(Env, Value)> = Vec.new()
+            for pair in move arg_sols {
+                let rv: Value = dispatch_call_values(prog, mod_idx, mut st, path.view_of(), pair.1.view_of())?
+                if rv.is_defined() {
+                    out.push((pair.0, move rv))
+                }
+            }
+            out
+        },
+        .UnaryMinus { inner, .. } => {
+            let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, inner.view(), env)?
+            let out: Vec<(Env, Value)> = Vec.new()
+            for pair in move sols {
+                let nv: Value = eval_unary_minus(pair.1)
+                if nv.is_defined() {
+                    out.push((pair.0, move nv))
+                }
+            }
+            out
+        },
+        .Not { inner, .. } => {
+            let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, inner.view(), env)?
+            let any_truthy: bool = for i in 0u64..sols.len() {
+                if sols[i].1.is_truthy() {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !any_truthy {
+                let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                out.push((env.clone(), Value.Bool(true)))
+                out
+            } else {
+                Vec.new()
+            }
+        },
+        .Binary { op, left, right, .. } => {
+            let lsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, left.view(), env)?
+            let out: Vec<(Env, Value)> = Vec.new()
+            for lpair in move lsols {
+                let rsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, right.view(), lpair.0)?
+                for rpair in move rsols {
+                    let v: Value = eval_binary_op(op, lpair.1, rpair.1)
+                    if v.is_defined() {
+                        out.push((rpair.0, move v))
+                    }
+                }
+            }
+            out
+        },
+        .Assign { left, right, .. } => {
+            let rsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, right.view(), env)?
+            let out: Vec<(Env, Value)> = Vec.new()
+            for rpair in move rsols {
+                let uenvs: Vec<Env> = unify_pattern_val(prog, mod_idx, mut st, left.view(), rpair.1, rpair.0, true)?
+                for ue in move uenvs {
+                    out.push((move ue, Value.Bool(true)))
+                }
+            }
+            out
+        },
+        .Unify { left, right, .. } => {
+            let uenvs: Vec<Env> = unify_exprs(prog, mod_idx, mut st, left.view(), right.view(), env)?
+            let out: Vec<(Env, Value)> = Vec.with_capacity(uenvs.len())
+            for ue in move uenvs {
+                out.push((move ue, Value.Bool(true)))
+            }
+            out
+        },
+        .In { key, val, coll, .. } => {
+            eval_in_expr(prog, mod_idx, mut st, key, val.view(), coll.view(), env)?
+        },
+    }
+}
+
+priv fn eval_in_expr(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    key_opt: Option<Box<Expr>>,
+    val_expr: Expr,
+    coll_expr: Expr,
+    env: Env,
+) -> Vec<(Env, Value)> fails { RegoError } {
+    let csols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, coll_expr, env)?
+    let out: Vec<(Env, Value)> = Vec.new()
+    for cpair in move csols {
+        let vsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, val_expr, cpair.0)?
+        for vpair in move vsols {
+            if key_opt is .Some(kb) {
+                let ksols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, kb.view(), vpair.0)?
+                for kpair in move ksols {
+                    let hit: bool = check_kv_in_coll(kpair.1, vpair.1, cpair.1)
+                    out.push((kpair.0, Value.Bool(hit)))
+                }
+            } else {
+                let hit: bool = check_v_in_coll(vpair.1, cpair.1)
+                out.push((vpair.0, Value.Bool(hit)))
+            }
+        }
+    }
+    out
+}
+
+priv fn check_v_in_coll(val: Value, coll: Value) -> bool {
+    match coll {
+        .Array(xs) => {
+            for i in 0u64..xs.len() {
+                if value_cmp(xs[i], val) is .Equal { return true }
+            }
+            false
+        },
+        .Set(_) => coll.set_contains(val),
+        .Object(entries) => {
+            for i in 0u64..entries.len() {
+                if value_cmp(entries[i].1, val) is .Equal { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn check_kv_in_coll(key: Value, val: Value, coll: Value) -> bool {
+    match coll {
+        .Array(xs) => {
+            if key.as_i64() is .Some(i) {
+                if i >= 0i64 && i.to_u64() < xs.len() {
+                    return value_cmp(xs[i.to_u64()], val) is .Equal
+                }
+            }
+            false
+        },
+        .Object(_) => {
+            if coll.object_get(key) is .Some(v) {
+                value_cmp(v, val) is .Equal
+            } else {
+                false
+            }
+        },
+        .Set(_) => (value_cmp(key, val) is .Equal) && coll.set_contains(val),
+        _ => false,
+    }
+}
+
+// --- Statement Evaluation (`with`, `some`, `every`, bodies) ---
+
+priv fn eval_with_mods_push(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    mods: [WithMod],
+    env: Env,
+) -> Option<u64> fails { RegoError } {
+    if mods.is_empty() { return .Some(0u64) }
+    let built: Vec<WithOverride> = Vec.with_capacity(mods.len)
+
+    for i in 0u64..mods.len {
+        if mods[i].target.is_empty() { return .None }
+        let root_raw: str = match mods[i].target[0] {
+            .Dot { name, .. } => name.clone(),
+            .Index { .. } => return .None,
+        }
+        // Expand import alias on `with` target if needed
+        let root: str = root_raw.clone()
+        let path: Vec<Value> = Vec.new()
+        if root != "input" && root != "data" {
+            if lookup_import(prog, mod_idx, root) is .Some(imp) {
+                if !imp.is_empty() {
+                    root = imp[0].clone()
+                    for j in 1u64..imp.len() {
+                        path.push(Value.String(imp[j].clone()))
+                    }
+                }
+            }
+        }
+        for j in 1u64..mods[i].target.len() {
+            match mods[i].target[j] {
+                .Dot { name, .. } => path.push(Value.String(name.clone())),
+                .Index { expr, .. } => {
+                    let ksols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, expr.view(), env)?
+                    if ksols.is_empty() { return .None }
+                    path.push(ksols[0].1.clone())
+                },
+            }
+        }
+        // Evaluate replacement value (or recognize function/builtin target for function mocking)
+        let func_target: Option<Vec<str>> = extract_mock_fn_path(prog, mod_idx, mods[i].value)
+        let val: Value = if func_target.is_some() {
+            Value.Undefined
+        } else {
+            let vsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, mods[i].value, env)?
+            if vsols.is_empty() { return .None }
+            vsols[0].1.clone()
+        }
+        built.push(WithOverride {
+            root: move root,
+            path: move path,
+            value: move val,
+            func_target: move func_target,
+        })
+    }
+
+    let count: u64 = built.len()
+    for ov in move built {
+        st.with_stack.push(move ov)
+    }
+    .Some(count)
+}
+
+/// Detects if a `with target as replacement` RHS names a built-in or user-defined function.
+priv fn extract_mock_fn_path(prog: Program, mod_idx: Option<u64>, e: Expr) -> Option<Vec<str>> {
+    let raw: Option<Vec<str>> = match e {
+        .Var { name, .. } => {
+            let v: Vec<str> = Vec.with_capacity(1u64)
+            v.push(name.clone())
+            .Some(move v)
+        },
+        .Ref { base, keys, .. } => {
+            if base.view() is .Var { name, .. } {
+                let v: Vec<str> = Vec.with_capacity(keys.len() + 1u64)
+                v.push(name.clone())
+                for i in 0u64..keys.len() {
+                    match keys[i] {
+                        .Dot { name: seg, .. } => v.push(seg.clone()),
+                        .Index { .. } => return .None,
+                    }
+                }
+                .Some(move v)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    if raw is .Some(parts) {
+        let joined: str = join_pkg_path(parts.view_of())
+        if is_builtin(joined) {
+            return .Some(move parts)
+        }
+        if parts.len() >= 2u64 && parts[0] == "data" {
+            let pkg: [str] = parts.view_of()[1u64..(parts.len() - 1u64)]
+            let fn_name: str = parts[parts.len() - 1u64].clone()
+            for mi in 0u64..prog.modules.len() {
+                if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
+                for ri in 0u64..prog.modules[mi].rules.len() {
+                    if prog.modules[mi].rules[ri] is .Function { name, .. } {
+                        if name == fn_name { return .Some(move parts) }
+                    }
+                }
+            }
+        }
+        if parts.len() == 1u64 {
+            if mod_idx is .Some(mi) {
+                if mi < prog.modules.len() {
+                    let pkg: [str] = prog.modules[mi].package_path.view_of()
+                    for m2 in 0u64..prog.modules.len() {
+                        if !pkg_matches_parts(prog.modules[m2].package_path.view_of(), pkg) { continue }
+                        for ri in 0u64..prog.modules[m2].rules.len() {
+                            if prog.modules[m2].rules[ri] is .Function { name, .. } {
+                                if name == parts[0] {
+                                    let qual: Vec<str> = Vec.with_capacity(pkg.len + 2u64)
+                                    qual.push("data")
+                                    for pi in 0u64..pkg.len { qual.push(pkg[pi].clone()) }
+                                    qual.push(parts[0].clone())
+                                    return .Some(move qual)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn pop_with_mods(mut st: EvalState, count: u64) {
+    for _ in 0u64..count {
+        let _ = st.with_stack.pop() ?? WithOverride { root: "", path: Vec.new(), value: Value.Undefined, func_target: .None }
+    }
+}
+
+/// Evaluates a single statement in `env`, returning all satisfying `(Env, expr_val)` branches.
+priv fn eval_stmt_all(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    stmt: Stmt,
+    env: Env,
+    allow_false_result: bool,
+) -> Vec<(Env, Value)> fails { RegoError } {
+    match stmt {
+        .SomeDecl { vars, .. } => {
+            let next: Env = env.clone()
+            for i in 0u64..vars.len() {
+                next.declare(vars[i])
+            }
+            let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+            out.push((move next, Value.Bool(true)))
+            out
+        },
+        .SomeIn { key, val, coll, with_mods, .. } => {
+            let pushed_opt: Option<u64> = eval_with_mods_push(prog, mod_idx, mut st, with_mods.view_of(), env)?
+            if pushed_opt is .Some(pushed) {
+                let res: Result<Vec<(Env, Value)>, RegoError> = try {
+                    eval_some_in_inner(prog, mod_idx, mut st, key, val, coll, env)?
+                }
+                pop_with_mods(mut st, pushed)
+                match res {
+                    .Ok(v) => move v,
+                    .Err(e) => fail e,
+                }
+            } else {
+                Vec.new()
+            }
+        },
+        .Every { key, val, domain, body, with_mods, .. } => {
+            let pushed_opt: Option<u64> = eval_with_mods_push(prog, mod_idx, mut st, with_mods.view_of(), env)?
+            if pushed_opt is .Some(pushed) {
+                let res: Result<Vec<(Env, Value)>, RegoError> = try {
+                    eval_every_inner(prog, mod_idx, mut st, key, val, domain, body.view_of(), env)?
+                }
+                pop_with_mods(mut st, pushed)
+                match res {
+                    .Ok(v) => move v,
+                    .Err(e) => fail e,
+                }
+            } else {
+                Vec.new()
+            }
+        },
+        .Expr { expr, with_mods, .. } => {
+            let pushed_opt: Option<u64> = eval_with_mods_push(prog, mod_idx, mut st, with_mods.view_of(), env)?
+            if pushed_opt is .Some(pushed) {
+                let res: Result<Vec<(Env, Value)>, RegoError> = try {
+                    let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, expr, env)?
+                    let out: Vec<(Env, Value)> = Vec.new()
+                    for pair in move sols {
+                        if allow_false_result {
+                            if pair.1.is_defined() {
+                                out.push(move pair)
+                            }
+                        } else if pair.1.is_truthy() {
+                            out.push(move pair)
+                        }
+                    }
+                    out
+                }
+                pop_with_mods(mut st, pushed)
+                match res {
+                    .Ok(v) => move v,
+                    .Err(e) => fail e,
+                }
+            } else {
+                Vec.new()
+            }
+        },
+    }
+}
+
+priv fn eval_some_in_inner(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    key_opt: Option<Expr>,
+    val_pat: Expr,
+    coll_expr: Expr,
+    env: Env,
+) -> Vec<(Env, Value)> fails { RegoError } {
+    let csols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, coll_expr, env)?
+    let out: Vec<(Env, Value)> = Vec.new()
+    for cpair in move csols {
+        let pairs: Vec<(Value, Value)> = coll_to_kv_pairs(cpair.1)
+        for kv in move pairs {
+            let envs_k: Vec<Env> = if key_opt is .Some(kp) {
+                unify_pattern_val(prog, mod_idx, mut st, kp, kv.0, cpair.0, true)?
+            } else {
+                let single: Vec<Env> = Vec.with_capacity(1u64)
+                single.push(cpair.0.clone())
+                single
+            }
+            for ek in move envs_k {
+                let envs_v: Vec<Env> = unify_pattern_val(prog, mod_idx, mut st, val_pat, kv.1, ek, true)?
+                for ev in move envs_v {
+                    out.push((move ev, Value.Bool(true)))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn coll_to_kv_pairs(coll: Value) -> Vec<(Value, Value)> {
+    match coll {
+        .Array(xs) => {
+            let out: Vec<(Value, Value)> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                out.push((Value.Int(i.to_i64()), xs[i].clone()))
+            }
+            out
+        },
+        .Set(xs) => {
+            let out: Vec<(Value, Value)> = Vec.with_capacity(xs.len())
+            for i in 0u64..xs.len() {
+                out.push((xs[i].clone(), xs[i].clone()))
+            }
+            out
+        },
+        .Object(entries) => entries.clone(),
+        _ => Vec.new(),
+    }
+}
+
+priv fn eval_every_inner(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    key_var: Option<str>,
+    val_var: str,
+    domain: Expr,
+    body: [Stmt],
+    env: Env,
+) -> Vec<(Env, Value)> fails { RegoError } {
+    let dsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, domain, env)?
+    let out: Vec<(Env, Value)> = Vec.new()
+    for dpair in move dsols {
+        let is_coll: bool = dpair.1 is .Array(_) | .Set(_) | .Object(_)
+        if !is_coll { continue }
+        let pairs: Vec<(Value, Value)> = coll_to_kv_pairs(dpair.1)
+        let all_ok: bool = for kv in move pairs {
+            let child_env: Env = dpair.0.clone()
+            if key_var is .Some(kn) {
+                child_env.declare(kn)
+                child_env.bind(kn, kv.0)
+            }
+            child_env.declare(val_var)
+            child_env.bind(val_var, kv.1)
+            let bsols: Vec<Env> = eval_stmts(prog, mod_idx, mut st, body, child_env)?
+            if bsols.is_empty() {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_ok {
+            out.push((dpair.0, Value.Bool(true)))
+        }
+    }
+    out
+}
+
+/// Evaluates a sequence of body statements with full backtracking, returning all satisfying `Env`s.
+pub fn eval_stmts(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    stmts: [Stmt],
+    init_env: Env,
+) -> Vec<Env> fails { RegoError } {
+    let cur: Vec<Env> = Vec.with_capacity(1u64)
+    cur.push(init_env.clone())
+    for i in 0u64..stmts.len {
+        let next: Vec<Env> = Vec.new()
+        for ei in 0u64..cur.len() {
+            let step: Vec<(Env, Value)> = eval_stmt_all(prog, mod_idx, mut st, stmts[i], cur[ei], false)?
+            for pair in move step {
+                next.push(pair.0)
+            }
+        }
+        cur = move next
+        if cur.is_empty() { return cur }
+    }
+    cur
+}
+
+// --- Top-Level Query & Rule Evaluation Entry Points ---
+
+/// Evaluates a parsed query and returns `(final_env, per_statement_values)` for every solution.
+pub fn eval_query_ast(
+    prog: Program,
+    mut st: EvalState,
+    query: Query,
+) -> Vec<(Env, Vec<Value>)> fails { RegoError } {
+    if query.stmts.is_empty() {
+        return Vec.new()
+    }
+    // Single value expression query (not `not`, `:=`, `=`) preserves `Bool(false)` as a result,
+    // matching OPA / Regorus `eval_query("1 > 2")` and `eval_query("data.pkg.allow")`.
+    let single_val_query: bool = if query.stmts.len() == 1u64 {
+        match query.stmts[0] {
+            .Expr { expr, .. } => !(expr is .Not { .. } | .Assign { .. } | .Unify { .. }),
+            _ => false,
+        }
+    } else {
+        false
+    }
+
+    let cur: Vec<(Env, Vec<Value>)> = Vec.with_capacity(1u64)
+    cur.push((Env.new(), Vec.with_capacity(query.stmts.len())))
+
+    for i in 0u64..query.stmts.len() {
+        let next: Vec<(Env, Vec<Value>)> = Vec.new()
+        for pair in move cur {
+            let step: Vec<(Env, Value)> = eval_stmt_all(prog, .None, mut st, query.stmts[i], pair.0, single_val_query)?
+            for sp in move step {
+                let vals: Vec<Value> = pair.1.clone()
+                vals.push(sp.1)
+                next.push((sp.0, move vals))
+            }
+        }
+        cur = move next
+        if cur.is_empty() { return cur }
+    }
+    cur
+}
+
+/// Evaluates a rule path such as `"data.authz.allow"` or `"data.policy.mount_device"`.
+pub fn eval_rule_path(
+    prog: Program,
+    mut st: EvalState,
+    rule_path: str,
+) -> Value fails { RegoError } {
+    let q: Query = parse_query(rule_path)?
+    if q.stmts.len() != 1u64 {
+        fail RegoError.eval("eval_rule expects a single rule reference path")
+    }
+    let sols: Vec<(Env, Value)> = match q.stmts[0] {
+        .Expr { expr, .. } => eval_expr_all(prog, .None, mut st, expr, Env.new())?,
+        _ => fail RegoError.eval("eval_rule expects a rule reference expression"),
+    }
+    if sols.is_empty() {
+        Value.Undefined
+    } else {
+        sols[0].1.clone()
+    }
+}

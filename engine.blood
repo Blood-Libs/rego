@@ -1,0 +1,188 @@
+/// High-level OPA Rego Engine API: policy management, base data, input, and query/rule evaluation.
+namespace rego
+
+/// A single evaluated expression inside a `QueryResult`.
+@derive(Eq, Show)
+pub struct ExprResult {
+    pub value: Value,
+}
+
+/// A single satisfying binding assignment and evaluated expression values from `Engine.eval_query`.
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub expressions: Vec<ExprResult>,
+    pub bindings: Value,
+}
+
+/// Collection of all solutions produced by `Engine.eval_query`.
+@derive(Eq, Show)
+pub struct QueryResults {
+    pub result: Vec<QueryResult>,
+}
+
+pub fn QueryResults.is_empty(qr: QueryResults) -> bool {
+    qr.result.is_empty()
+}
+
+pub fn QueryResults.len(qr: QueryResults) -> u64 {
+    qr.result.len()
+}
+
+/// Returns the first expression value of the first result, if present.
+pub fn QueryResults.first_value(qr: QueryResults) -> Option<Value> {
+    if qr.result.is_empty() || qr.result[0].expressions.is_empty() {
+        .None
+    } else {
+        .Some(qr.result[0].expressions[0].value.clone())
+    }
+}
+
+/// Serializes `QueryResults` to canonical JSON (`{"result":[...]}`).
+pub fn QueryResults.to_json(qr: QueryResults) -> str {
+    let items: Vec<Value> = Vec.with_capacity(qr.result.len())
+    for i in 0u64..qr.result.len() {
+        let expr_vals: Vec<Value> = Vec.with_capacity(qr.result[i].expressions.len())
+        for j in 0u64..qr.result[i].expressions.len() {
+            let eo: Value = Value.empty_object()
+            eo.object_insert_str("value", qr.result[i].expressions[j].value.clone())
+            expr_vals.push(move eo)
+        }
+        let row: Value = Value.empty_object()
+        row.object_insert_str("expressions", Value.Array(move expr_vals))
+        let has_bindings: bool = match qr.result[i].bindings {
+            .Object(entries) => !entries.is_empty(),
+            _ => false,
+        }
+        if has_bindings {
+            row.object_insert_str("bindings", qr.result[i].bindings.clone())
+        }
+        items.push(move row)
+    }
+    let root: Value = Value.empty_object()
+    root.object_insert_str("result", Value.Array(move items))
+    root.to_json()
+}
+
+/// Stateful OPA Rego policy evaluation engine.
+pub struct Engine {
+    priv program: Program,
+}
+
+/// Creates a new empty Rego `Engine` with empty `data` (`{}`) and `Undefined` `input`.
+pub fn Engine.new() -> Engine {
+    Engine {
+        program: Program {
+            modules: Vec.new(),
+            base_data: Value.empty_object(),
+            input: Value.Undefined,
+        },
+    }
+}
+
+/// Parses and adds a Rego policy module to the engine.
+/// Returns the fully qualified package path (e.g. `"data.authz.rbac"`).
+pub fn Engine.add_policy(mut e: Engine, path: str, rego_src: str) -> str fails { RegoError } {
+    let m: Module = parse_module(path, rego_src)?
+    let pkg_name: str = join_pkg_path(m.package_path.view_of())
+    e.program.modules.push(move m)
+    if pkg_name.is_empty() { "data" } else { "data.${pkg_name}" }
+}
+
+/// Deep-merges a structured `Value` object into the engine's base `data` document.
+pub fn Engine.add_data(mut e: Engine, move data: Value) fails { RegoError } {
+    if !(data is .Object(_)) {
+        fail RegoError.invalid_policy("base data document must be a JSON object")
+    }
+    merge_data(mut e.program.base_data, move data)?
+}
+
+/// Parses a JSON object string and deep-merges it into the engine's base `data` document.
+pub fn Engine.add_data_json(mut e: Engine, json_str: str) fails { RegoError } {
+    let v: Value = Value.from_json(json_str)?
+    e.add_data(move v)?
+}
+
+/// Resets the engine's base `data` document to an empty object `{}`.
+pub fn Engine.clear_data(mut e: Engine) {
+    e.program.base_data = Value.empty_object()
+}
+
+/// Sets the engine's `input` document from a `Value`.
+pub fn Engine.set_input(mut e: Engine, move input: Value) {
+    e.program.input = move input
+}
+
+/// Parses a JSON string and sets it as the engine's `input` document.
+pub fn Engine.set_input_json(mut e: Engine, json_str: str) fails { RegoError } {
+    let v: Value = Value.from_json(json_str)?
+    e.program.input = move v
+}
+
+/// Returns the list of distinct loaded package paths (e.g. `["data.authz", "data.policy"]`).
+pub fn Engine.get_packages(e: Engine) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..e.program.modules.len() {
+        let pk: str = "data.${join_pkg_path(e.program.modules[i].package_path.view_of())}"
+        let seen: bool = for j in 0u64..out.len() {
+            if out[j] == pk { break true }
+        } else {
+            false
+        }
+        if !seen {
+            out.push(move pk)
+        }
+    }
+    out
+}
+
+/// Evaluates an arbitrary Rego query string against loaded policies, data, and input.
+pub fn Engine.eval_query(e: Engine, query_str: str) -> QueryResults fails { RegoError } {
+    let query: Query = parse_query(query_str)?
+    let st: EvalState = EvalState.new()
+    let sols: Vec<(Env, Vec<Value>)> = eval_query_ast(e.program, mut st, query)?
+    let rows: Vec<QueryResult> = Vec.with_capacity(sols.len())
+    for pair in move sols {
+        let exprs: Vec<ExprResult> = Vec.with_capacity(pair.1.len())
+        for v in move pair.1 {
+            exprs.push(ExprResult { value: move v })
+        }
+        let bindings: Value = pair.0.to_object()
+        rows.push(QueryResult { expressions: move exprs, bindings: move bindings })
+    }
+    QueryResults { result: move rows }
+}
+
+/// Evaluates a specific rule or data path (e.g. `"data.authz.allow"`), returning `Value.Undefined` if undefined.
+pub fn Engine.eval_rule(e: Engine, path: str) -> Value fails { RegoError } {
+    let st: EvalState = EvalState.new()
+    eval_rule_path(e.program, mut st, path)?
+}
+
+/// Evaluates a boolean Rego query (returns `true` if the single result is `Bool(true)`,
+/// `false` if empty/undefined or `Bool(false)`, and fails `EvalError` if non-boolean or multi-valued).
+pub fn Engine.eval_bool_query(e: Engine, query_str: str) -> bool fails { RegoError } {
+    let qr: QueryResults = e.eval_query(query_str)?
+    if qr.result.is_empty() {
+        return false
+    }
+    if qr.result.len() > 1u64 {
+        fail RegoError.eval("boolean query produced more than one result")
+    }
+    if qr.result[0].expressions.len() != 1u64 {
+        fail RegoError.eval("boolean query must produce a single expression value")
+    }
+    match qr.result[0].expressions[0].value {
+        .Bool(b) => b,
+        other => fail RegoError.eval("boolean query evaluated to ${other.type_name()}, expected boolean"),
+    }
+}
+
+/// Convenience helper for allow/deny authorization queries: returns `true` iff the query
+/// evaluates to a single `Bool(true)` result, and `false` otherwise (never failing on undefined).
+pub fn Engine.eval_allow_query(e: Engine, query_str: str) -> bool fails { RegoError } {
+    let qr: QueryResults = e.eval_query(query_str)?
+    if qr.result.len() != 1u64 || qr.result[0].expressions.len() != 1u64 {
+        return false
+    }
+    qr.result[0].expressions[0].value is .Bool(true)
+}

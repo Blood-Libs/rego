@@ -1,0 +1,207 @@
+/// Comprehensive tests for OPA Rego standard built-ins (aggregates, arrays, sets, objects,
+/// strings, numbers, types, JSON, Base64/Base64URL, URL query, regex, IPv4/IPv6 CIDR, SHA-256).
+namespace rego
+
+priv fn eval_val(q: str) -> Value fails { RegoError } {
+    let eng: Engine = Engine.new()
+    let qr: QueryResults = eng.eval_query(q)?
+    qr.first_value() ?? Value.Undefined
+}
+
+test "builtins aggregates count sum product max min sort all any" {
+    assert eval_val("count([1, 2, 3])")? == Value.Int(3i64)
+    assert eval_val("count({1, 2, 2})")? == Value.Int(2i64)
+    assert eval_val("count({\"a\": 1, \"b\": 2})")? == Value.Int(2i64)
+    assert eval_val("count(\"héllo😀\")")? == Value.Int(6i64)
+
+    assert eval_val("sum([1, 2, 3, 4])")? == Value.Int(10i64)
+    assert eval_val("sum([])")? == Value.Int(0i64)
+    assert eval_val("sum({1.5, 2.5})")? == Value.Int(4i64)
+
+    assert eval_val("product([2, 3, 4])")? == Value.Int(24i64)
+    assert eval_val("product([])")? == Value.Int(1i64)
+
+    assert eval_val("max([3, 1, 9, 2])")? == Value.Int(9i64)
+    assert eval_val("min([3, 1, 9, 2])")? == Value.Int(1i64)
+    assert eval_val("max([])")? is .Undefined
+    assert eval_val("min(set())")? is .Undefined
+
+    assert eval_val("sort([3, 1, 2])")? == Value.array([Value.Int(1i64), Value.Int(2i64), Value.Int(3i64)])
+    assert eval_val("sort({\"c\", \"a\", \"b\"})")? == Value.array([Value.String("a"), Value.String("b"), Value.String("c")])
+
+    assert eval_val("all([true, true])")? == Value.Bool(true)
+    assert eval_val("all([true, false])")? == Value.Bool(false)
+    assert eval_val("all([true, 1])")? == Value.Bool(false)
+    assert eval_val("all([])")? == Value.Bool(true)
+
+    assert eval_val("any([false, true])")? == Value.Bool(true)
+    assert eval_val("any([false, 1])")? == Value.Bool(false)
+    assert eval_val("any([])")? == Value.Bool(false)
+}
+
+test "builtins arrays sets and objects" {
+    assert eval_val("array.concat([1, 2], [3, 4])")? == Value.array([Value.Int(1i64), Value.Int(2i64), Value.Int(3i64), Value.Int(4i64)])
+    assert eval_val("array.slice([10, 20, 30, 40], 1, 3)")? == Value.array([Value.Int(20i64), Value.Int(30i64)])
+    assert eval_val("array.slice([10, 20, 30], -5, 100)")? == Value.array([Value.Int(10i64), Value.Int(20i64), Value.Int(30i64)])
+    assert eval_val("array.slice([10, 20, 30], 2, 1)")? == Value.empty_array()
+    assert eval_val("array.reverse([1, 2, 3])")? == Value.array([Value.Int(3i64), Value.Int(2i64), Value.Int(1i64)])
+
+    assert eval_val("intersection({{1, 2, 3}, {2, 3, 4}, {3, 5}})")? == Value.make_set([Value.Int(3i64)])
+    assert eval_val("intersection(set())")? == Value.empty_set()
+    assert eval_val("union({{1, 2}, {2, 3}, {4}})")? == Value.make_set([Value.Int(1i64), Value.Int(2i64), Value.Int(3i64), Value.Int(4i64)])
+
+    assert eval_val("object.get({\"a\": 1}, \"a\", 99)")? == Value.Int(1i64)
+    assert eval_val("object.get({\"a\": 1}, \"b\", 99)")? == Value.Int(99i64)
+    assert eval_val("object.get({\"a\": {\"b\": [10, 20]}}, [\"a\", \"b\", 1], 0)")? == Value.Int(20i64)
+
+    assert eval_val("object.keys({\"b\": 2, \"a\": 1})")? == Value.make_set([Value.String("a"), Value.String("b")])
+    assert eval_val("object.remove({\"a\": 1, \"b\": 2, \"c\": 3}, [\"a\", \"c\"])")? == Value.make_object([(Value.String("b"), Value.Int(2i64))])
+    assert eval_val("object.union({\"a\": {\"x\": 1, \"y\": 2}}, {\"a\": {\"y\": 9, \"z\": 3}})")? == Value.from_json("{\"a\":{\"x\":1,\"y\":9,\"z\":3}}")?
+    assert eval_val("object.filter({\"a\": 1, \"b\": 2, \"c\": 3}, {\"a\", \"c\"})")? == Value.from_json("{\"a\":1,\"c\":3}")?
+    assert eval_val("object.filter({\"a\": {\"x\": 1, \"y\": 2}, \"b\": 3}, {\"a\": {\"x\": true}})")? == Value.from_json("{\"a\":{\"x\":1}}")?
+
+    assert eval_val("object.subset({\"a\": 1, \"b\": {\"x\": 2, \"y\": 3}}, {\"b\": {\"x\": 2}})")? == Value.Bool(true)
+    assert eval_val("object.subset({\"a\": 1, \"b\": {\"x\": 2}}, {\"b\": {\"x\": 9}})")? == Value.Bool(false)
+    assert eval_val("object.subset([1, 2, 3, 4], [2, 3])")? == Value.Bool(true)
+    assert eval_val("object.subset([1, 2, 3, 4], [2, 4])")? == Value.Bool(false)
+    assert eval_val("object.subset({1, 2, 3}, {1, 3})")? == Value.Bool(true)
+}
+
+test "builtins strings full suite" {
+    assert eval_val("concat(\", \", [\"a\", \"b\", \"c\"])")? == Value.String("a, b, c")
+    assert eval_val("contains(\"hello world\", \"world\")")? == Value.Bool(true)
+    assert eval_val("contains(\"hello\", \"xyz\")")? == Value.Bool(false)
+    assert eval_val("startswith(\"foobar\", \"foo\")")? == Value.Bool(true)
+    assert eval_val("endswith(\"foobar\", \"bar\")")? == Value.Bool(true)
+    assert eval_val("lower(\"HeLLo ÁÉ\")")? == Value.String("hello áé")
+    assert eval_val("upper(\"HeLLo áé\")")? == Value.String("HELLO ÁÉ")
+    assert eval_val("replace(\"a-b-c\", \"-\", \"_\")")? == Value.String("a_b_c")
+    assert eval_val("split(\"a,b,c\", \",\")")? == Value.array([Value.String("a"), Value.String("b"), Value.String("c")])
+    assert eval_val("split(\"ab\", \"\")")? == Value.array([Value.String("a"), Value.String("b")])
+
+    assert eval_val("sprintf(\"hi %s #%04d (%.2f) %x %t %%\", [\"alice\", 7, 3.14159, 255, true])")? == Value.String("hi alice #0007 (3.14) ff true %")
+    assert eval_val("sprintf(\"%v\", [[1, 2]])")? == Value.String("[1, 2]")
+
+    assert eval_val("substring(\"héllo\", 1, 3)")? == Value.String("éll")
+    assert eval_val("substring(\"hello\", 2, -1)")? == Value.String("llo")
+    assert eval_val("substring(\"hello\", -1, 2)")? is .Undefined
+
+    assert eval_val("trim(\"xxhelloxx\", \"x\")")? == Value.String("hello")
+    assert eval_val("trim_left(\"xxhelloxx\", \"x\")")? == Value.String("helloxx")
+    assert eval_val("trim_right(\"xxhelloxx\", \"x\")")? == Value.String("xxhello")
+    assert eval_val("trim_prefix(\"pre_val\", \"pre_\")")? == Value.String("val")
+    assert eval_val("trim_suffix(\"val_suf\", \"_suf\")")? == Value.String("val")
+    assert eval_val("trim_space(\"  \\t hi \\n \")")? == Value.String("hi")
+
+    assert eval_val("indexof(\"héllo\", \"l\")")? == Value.Int(2i64)
+    assert eval_val("indexof(\"hello\", \"z\")")? == Value.Int(-1i64)
+    assert eval_val("indexof_n(\"banana\", \"na\")")? == Value.array([Value.Int(2i64), Value.Int(4i64)])
+
+    assert eval_val("format_int(255, 16)")? == Value.String("ff")
+    assert eval_val("format_int(10, 2)")? == Value.String("1010")
+    assert eval_val("format_int(-15, 8)")? == Value.String("-17")
+    assert eval_val("format_int(42, 10)")? == Value.String("42")
+    assert eval_val("format_int(42, 7)")? is .Undefined
+
+    assert eval_val("strings.count(\"abababa\", \"aba\")")? == Value.Int(2i64)
+    assert eval_val("strings.reverse(\"héllo\")")? == Value.String("olléh")
+    assert eval_val("strings.any_prefix_match(\"foobar\", [\"baz\", \"foo\"])")? == Value.Bool(true)
+    assert eval_val("strings.any_suffix_match(\"foobar\", [\"bar\", \"baz\"])")? == Value.Bool(true)
+    assert eval_val("strings.replace_n({\"a\": \"1\", \"b\": \"2\"}, \"abca\")")? == Value.String("12c1")
+}
+
+test "builtins numbers types semver and bitwise" {
+    assert eval_val("abs(-42)")? == Value.Int(42i64)
+    assert eval_val("abs(-3.5)")? == Value.Float(3.5)
+    assert eval_val("ceil(2.1)")? == Value.Int(3i64)
+    assert eval_val("ceil(-2.1)")? == Value.Int(-2i64)
+    assert eval_val("floor(2.9)")? == Value.Int(2i64)
+    assert eval_val("floor(-2.1)")? == Value.Int(-3i64)
+    assert eval_val("round(2.5)")? == Value.Int(3i64)
+    assert eval_val("round(-2.5)")? == Value.Int(-3i64)
+
+    assert eval_val("numbers.range(1, 4)")? == Value.array([Value.Int(1i64), Value.Int(2i64), Value.Int(3i64), Value.Int(4i64)])
+    assert eval_val("numbers.range(3, 1)")? == Value.array([Value.Int(3i64), Value.Int(2i64), Value.Int(1i64)])
+    assert eval_val("numbers.range_step(0, 6, 2)")? == Value.array([Value.Int(0i64), Value.Int(2i64), Value.Int(4i64), Value.Int(6i64)])
+
+    assert eval_val("to_number(\"42\")")? == Value.Int(42i64)
+    assert eval_val("to_number(\"-3.5\")")? == Value.Float(-3.5)
+    assert eval_val("to_number(true)")? == Value.Int(1i64)
+    assert eval_val("to_number(false)")? == Value.Int(0i64)
+    assert eval_val("to_number(null)")? == Value.Int(0i64)
+    assert eval_val("to_number(\"abc\")")? is .Undefined
+
+    assert eval_val("is_number(42)")? == Value.Bool(true)
+    assert eval_val("is_string(\"hi\")")? == Value.Bool(true)
+    assert eval_val("is_boolean(false)")? == Value.Bool(true)
+    assert eval_val("is_array([])")? == Value.Bool(true)
+    assert eval_val("is_set(set())")? == Value.Bool(true)
+    assert eval_val("is_object({})")? == Value.Bool(true)
+    assert eval_val("is_null(null)")? == Value.Bool(true)
+    assert eval_val("type_name({1, 2})")? == Value.String("set")
+    assert eval_val("type_name({\"a\": 1})")? == Value.String("object")
+    assert eval_val("type_name(null)")? == Value.String("null")
+
+    assert eval_val("semver.compare(\"1.2.3\", \"1.2.3\")")? == Value.Int(0i64)
+    assert eval_val("semver.compare(\"0.2.0\", \"0.3.0\")")? == Value.Int(-1i64)
+    assert eval_val("semver.compare(\"2.0.0\", \"1.9.9\")")? == Value.Int(1i64)
+
+    assert eval_val("bits.and(12, 10)")? == Value.Int(8i64)
+    assert eval_val("bits.or(12, 10)")? == Value.Int(14i64)
+    assert eval_val("bits.xor(12, 10)")? == Value.Int(6i64)
+    assert eval_val("bits.lsh(1, 4)")? == Value.Int(16i64)
+    assert eval_val("bits.rsh(16, 2)")? == Value.Int(4i64)
+}
+
+test "builtins encoding regex cidr and crypto sha256" {
+    assert eval_val("json.marshal({\"b\": 2, \"a\": 1})")? == Value.String("{\"a\":1,\"b\":2}")
+    assert eval_val("json.unmarshal(\"[1, true, \\\"x\\\"]\")")? == Value.array([Value.Int(1i64), Value.Bool(true), Value.String("x")])
+    assert eval_val("json.is_valid(\"{\\\"ok\\\":1}\")")? == Value.Bool(true)
+    assert eval_val("json.is_valid(\"{bad\")")? == Value.Bool(false)
+
+    assert eval_val("base64.encode(\"hello world\")")? == Value.String("aGVsbG8gd29ybGQ=")
+    assert eval_val("base64.decode(\"aGVsbG8gd29ybGQ=\")")? == Value.String("hello world")
+    assert eval_val("base64.is_valid(\"aGVsbG8=\")")? == Value.Bool(true)
+    assert eval_val("base64.is_valid(\"not*valid\")")? == Value.Bool(false)
+
+    assert eval_val("base64url.encode(\"a?b/c\")")? == Value.String("YT9iL2M=")
+    assert eval_val("base64url.encode_no_pad(\"a?b/c\")")? == Value.String("YT9iL2M")
+    assert eval_val("base64url.decode(\"YT9iL2M\")")? == Value.String("a?b/c")
+
+    assert eval_val("urlquery.encode(\"hello world&a=1\")")? == Value.String("hello+world%26a%3D1")
+    assert eval_val("urlquery.decode(\"hello+world%26a%3D1\")")? == Value.String("hello world&a=1")
+
+    assert eval_val("hex.encode(\"hi\")")? == Value.String("6869")
+    assert eval_val("hex.decode(\"6869\")")? == Value.String("hi")
+
+    assert eval_val("regex.match(`^[a-z]+-[0-9]+$`, \"svc-42\")")? == Value.Bool(true)
+    assert eval_val("regex.match(`^[a-z]+-[0-9]+$`, \"SVC-42\")")? == Value.Bool(false)
+    assert eval_val("regex.is_valid(\"[a-z]+\")")? == Value.Bool(true)
+    assert eval_val("regex.is_valid(\"[unclosed\")")? == Value.Bool(false)
+    assert eval_val("regex.split(`[,;]\\s*`, \"a, b;c\")")? == Value.array([Value.String("a"), Value.String("b"), Value.String("c")])
+
+    // IPv4 CIDR
+    assert eval_val("net.cidr_is_valid(\"10.0.0.0/8\")")? == Value.Bool(true)
+    assert eval_val("net.cidr_is_valid(\"10.0.0.0/33\")")? == Value.Bool(false)
+    assert eval_val("net.cidr_contains(\"192.168.1.0/24\", \"192.168.1.42\")")? == Value.Bool(true)
+    assert eval_val("net.cidr_contains(\"192.168.1.0/24\", \"192.168.2.1\")")? == Value.Bool(false)
+    assert eval_val("net.cidr_contains(\"10.0.0.0/8\", \"10.20.0.0/16\")")? == Value.Bool(true)
+    assert eval_val("net.cidr_contains(\"10.20.0.0/16\", \"10.0.0.0/8\")")? == Value.Bool(false)
+    assert eval_val("net.cidr_contains(\"0.0.0.0/0\", \"8.8.8.8\")")? == Value.Bool(true)
+    assert eval_val("net.cidr_intersects(\"10.0.0.0/8\", \"10.1.2.0/24\")")? == Value.Bool(true)
+    assert eval_val("net.cidr_intersects(\"10.1.2.0/24\", \"10.0.0.0/8\")")? == Value.Bool(true)
+    assert eval_val("net.cidr_intersects(\"10.0.0.0/24\", \"10.0.1.0/24\")")? == Value.Bool(false)
+
+    // IPv6 CIDR
+    assert eval_val("net.cidr_is_valid(\"2001:db8::/32\")")? == Value.Bool(true)
+    assert eval_val("net.cidr_contains(\"2001:db8::/32\", \"2001:db8:abcd::1\")")? == Value.Bool(true)
+    assert eval_val("net.cidr_contains(\"2001:db8::/32\", \"2001:db9::1\")")? == Value.Bool(false)
+    assert eval_val("net.cidr_contains(\"::/0\", \"::1\")")? == Value.Bool(true)
+    assert eval_val("net.cidr_intersects(\"2001:db8::/32\", \"2001:db8:1::/48\")")? == Value.Bool(true)
+    assert eval_val("net.cidr_contains(\"10.0.0.0/8\", \"::1\")")? == Value.Bool(false)
+
+    // SHA-256 & SHA-1 NIST vectors
+    assert eval_val("crypto.sha256(\"\")")? == Value.String("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert eval_val("crypto.sha256(\"abc\")")? == Value.String("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert eval_val("crypto.sha1(\"abc\")")? == Value.String("a9993e364706816aba3e25717850c26c9cd0d89d")
+}

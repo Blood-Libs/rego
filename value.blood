@@ -1,0 +1,1116 @@
+/// OPA Rego runtime value model, canonical total ordering, equality, set/object operations,
+/// and strict RFC 8259 JSON parser/serializer.
+namespace rego
+
+/// Rego runtime value covering all OPA data types plus `Undefined`.
+/// `Set` elements are always kept canonically sorted and deduplicated.
+/// `Object` entries support arbitrary `Value` keys, kept canonically sorted by key.
+pub enum Value {
+    Undefined,
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(str),
+    Array(Vec<Value>),
+    Set(Vec<Value>),
+    Object(Vec<(Value, Value)>),
+}
+
+// --- Convenience constructors ---
+
+pub fn Value.undefined() -> Value { Value.Undefined }
+pub fn Value.null() -> Value { Value.Null }
+pub fn Value.bool(b: bool) -> Value { Value.Bool(b) }
+pub fn Value.int(i: i64) -> Value { Value.Int(i) }
+pub fn Value.float(f: f64) -> Value { Value.Float(f) }
+pub fn Value.string(s: str) -> Value { Value.String(s.clone()) }
+pub fn Value.array(move items: Vec<Value>) -> Value { Value.Array(move items) }
+pub fn Value.empty_array() -> Value { Value.Array(Vec.new()) }
+pub fn Value.empty_set() -> Value { Value.Set(Vec.new()) }
+pub fn Value.empty_object() -> Value { Value.Object(Vec.new()) }
+
+// --- Predicates & type metadata ---
+
+pub fn Value.is_undefined(v: Value) -> bool {
+    v is .Undefined
+}
+
+pub fn Value.is_defined(v: Value) -> bool {
+    !(v is .Undefined)
+}
+
+/// Rego truthiness: every defined value except `Bool(false)` is truthy.
+pub fn Value.is_truthy(v: Value) -> bool {
+    match v {
+        .Undefined => false,
+        .Bool(b) => b,
+        _ => true,
+    }
+}
+
+pub fn Value.is_number(v: Value) -> bool {
+    v is .Int(_) | .Float(_)
+}
+
+/// OPA `type_name(x)` string for a runtime value.
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Int(_) => "number",
+        .Float(_) => "number",
+        .String(_) => "string",
+        .Array(_) => "array",
+        .Object(_) => "object",
+        .Set(_) => "set",
+    }
+}
+
+/// Exact `f64` representation of a numeric value, if `Int` or `Float`.
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Int(i) => .Some(i.to_f64()),
+        .Float(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+/// Exact `i64` representation if `Int`, or if `Float` is a finite whole number in `i64` range.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(i) => .Some(i),
+        .Float(f) => float_to_exact_i64(f),
+        _ => .None,
+    }
+}
+
+/// Extracts `bool` if `Value.Bool`.
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+/// Extracts string view if `Value.String`.
+pub fn Value.as_str(v: Value) -> Option<view str> {
+    match v {
+        .String(s) => .Some(s[0..s.len()]),
+        _ => .None,
+    }
+}
+
+// --- Exact numeric helpers ---
+
+/// `2^63` as exact `f64`.
+priv const F64_TWO_POW_63: f64 = 9223372036854775808.0
+/// `-2^63` as exact `f64`.
+priv const F64_NEG_TWO_POW_63: f64 = -9223372036854775808.0
+
+pub fn float_to_exact_i64(f: f64) -> Option<i64> {
+    if !f.is_finite() {
+        return .None
+    }
+    if f < F64_NEG_TWO_POW_63 || f >= F64_TWO_POW_63 {
+        return .None
+    }
+    if f.floor() != f {
+        return .None
+    }
+    let i: i64 = f.to_i64()
+    if i.to_f64() == f {
+        .Some(i)
+    } else {
+        .None
+    }
+}
+
+/// Normalizes a float that is an exact integer into `Value.Int` when safe (for arithmetic results).
+pub fn value_from_f64(f: f64) -> Value {
+    if !f.is_finite() {
+        return Value.Undefined
+    }
+    if f == 0.0 {
+        return Value.Int(0i64)
+    }
+    if float_to_exact_i64(f) is .Some(i) {
+        // Only demote when within IEEE-754 exact integer range [-2^53, 2^53]
+        if i >= -9007199254740992i64 && i <= 9007199254740992i64 {
+            return Value.Int(i)
+        }
+    }
+    Value.Float(f)
+}
+
+/// Exact total comparison between `i64` and `f64` without precision loss at 2^53..2^63.
+pub fn cmp_i64_f64(a: i64, b: f64) -> Ordering {
+    if b.is_nan() {
+        return .Less
+    }
+    if b < F64_NEG_TWO_POW_63 {
+        return .Greater
+    }
+    if b >= F64_TWO_POW_63 {
+        return .Less
+    }
+    let fl: f64 = b.floor()
+    let bi: i64 = fl.to_i64()
+    if a < bi {
+        .Less
+    } else if a > bi {
+        .Greater
+    } else if b > fl {
+        .Less
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_f64_total(a: f64, b: f64) -> Ordering {
+    let a_nan: bool = a.is_nan()
+    let b_nan: bool = b.is_nan()
+    if a_nan && b_nan {
+        return .Equal
+    }
+    if a_nan {
+        return .Greater
+    }
+    if b_nan {
+        return .Less
+    }
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn invert_ordering(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+}
+
+/// OPA canonical type rank:
+/// `Undefined (0) < Null (1) < Bool (2) < Number (3) < String (4) < Array (5) < Object (6) < Set (7)`.
+priv fn type_rank(v: Value) -> u8 {
+    match v {
+        .Undefined => 0u8,
+        .Null => 1u8,
+        .Bool(_) => 2u8,
+        .Int(_) => 3u8,
+        .Float(_) => 3u8,
+        .String(_) => 4u8,
+        .Array(_) => 5u8,
+        .Object(_) => 6u8,
+        .Set(_) => 7u8,
+    }
+}
+
+/// Total canonical comparison according to the OPA Rego specification:
+/// `Null < Bool < Number < String < Array < Object < Set`.
+pub fn value_cmp(a: Value, b: Value) -> Ordering {
+    let ra: u8 = type_rank(a)
+    let rb: u8 = type_rank(b)
+    if ra != rb {
+        return ra.cmp(rb)
+    }
+    match (a, b) {
+        (.Undefined, .Undefined) => .Equal,
+        (.Null, .Null) => .Equal,
+        (.Bool(x), .Bool(y)) => {
+            if x == y { .Equal } else if !x { .Less } else { .Greater }
+        },
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Int(x), .Float(y)) => cmp_i64_f64(x, y),
+        (.Float(x), .Int(y)) => invert_ordering(cmp_i64_f64(y, x)),
+        (.Float(x), .Float(y)) => cmp_f64_total(x, y),
+        (.String(x), .String(y)) => std.text.cmp(x, y),
+        (.Array(xs), .Array(ys)) => cmp_value_slice(xs.view_of(), ys.view_of()),
+        (.Set(xs), .Set(ys)) => cmp_value_slice(xs.view_of(), ys.view_of()),
+        (.Object(xs), .Object(ys)) => cmp_object_entries(xs, ys),
+        _ => .Equal,
+    }
+}
+
+priv fn cmp_value_slice(xs: [Value], ys: [Value]) -> Ordering {
+    let n: u64 = if xs.len < ys.len { xs.len } else { ys.len }
+    for i in 0u64..n {
+        let c: Ordering = value_cmp(xs[i], ys[i])
+        if !(c is .Equal) {
+            return c
+        }
+    }
+    xs.len.cmp(ys.len)
+}
+
+priv fn cmp_object_entries(xs: Vec<(Value, Value)>, ys: Vec<(Value, Value)>) -> Ordering {
+    let xn: u64 = xs.len()
+    let yn: u64 = ys.len()
+    let n: u64 = if xn < yn { xn } else { yn }
+    for i in 0u64..n {
+        let ck: Ordering = value_cmp(xs[i].0, ys[i].0)
+        if !(ck is .Equal) {
+            return ck
+        }
+        let cv: Ordering = value_cmp(xs[i].1, ys[i].1)
+        if !(cv is .Equal) {
+            return cv
+        }
+    }
+    xn.cmp(yn)
+}
+
+impl Eq for Value {
+    fn eq(a: Self, b: Self) -> bool {
+        value_cmp(a, b) is .Equal
+    }
+}
+
+impl Ord for Value {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        value_cmp(a, b)
+    }
+
+    fn unordered(v: Self) -> bool {
+        match v {
+            .Float(f) => f.is_nan(),
+            _ => false,
+        }
+    }
+}
+
+impl std.Show for Value {
+    fn show(v: Self, mut s: str) {
+        if v is .Undefined {
+            s.push("<undefined>")
+        } else {
+            s.push(v.to_json())
+        }
+    }
+}
+
+// --- Canonical Set & Object construction and operations ---
+
+/// Builds a canonically sorted, deduplicated Rego `Value.Set`.
+pub fn Value.make_set(move items: Vec<Value>) -> Value {
+    let mut_items: Vec<Value> = move items
+    if mut_items.len() <= 1u64 {
+        return Value.Set(move mut_items)
+    }
+    mut_items.sort()
+    let dedup: Vec<Value> = Vec.with_capacity(mut_items.len())
+    for item in move mut_items {
+        if dedup.is_empty() {
+            dedup.push(move item)
+        } else {
+            let last_idx: u64 = dedup.len() - 1u64
+            if !(value_cmp(dedup[last_idx], item) is .Equal) {
+                dedup.push(move item)
+            }
+        }
+    }
+    Value.Set(move dedup)
+}
+
+priv fn replace_val(mut xs: Vec<Value>, idx: u64, move val: Value) -> Value {
+    std.Vec.replace(mut xs, idx, move val) ?? Value.Null
+}
+
+priv fn replace_entry(mut xs: Vec<(Value, Value)>, idx: u64, move val: (Value, Value)) -> (Value, Value) {
+    std.Vec.replace(mut xs, idx, move val) ?? (Value.Null, Value.Null)
+}
+
+/// Stable merge sort for object entries by key (preserving last entry on duplicate key).
+priv fn sort_object_entries(move entries: Vec<(Value, Value)>) -> Vec<(Value, Value)> {
+    let n: u64 = entries.len()
+    if n <= 1u64 {
+        return entries
+    }
+    // Insertion sort for small objects (fast path for typical Rego objects)
+    if n <= 16u64 {
+        let out: Vec<(Value, Value)> = Vec.with_capacity(n)
+        for pair in move entries {
+            let pos: u64 = out.len()
+            out.push(move pair)
+            let j: u64 = pos
+            while j > 0u64 {
+                if value_cmp(out[j - 1u64].0, out[j].0) is .Greater {
+                    let tmp: (Value, Value) = replace_entry(mut out, j, (Value.Null, Value.Null))
+                    let prev: (Value, Value) = replace_entry(mut out, j - 1u64, move tmp)
+                    let _ = replace_entry(mut out, j, move prev)
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+        }
+        return out
+    }
+    let mid: u64 = n / 2u64
+    let left_in: Vec<(Value, Value)> = Vec.with_capacity(mid)
+    let right_in: Vec<(Value, Value)> = Vec.with_capacity(n - mid)
+    let idx: u64 = 0u64
+    for pair in move entries {
+        if idx < mid {
+            left_in.push(move pair)
+        } else {
+            right_in.push(move pair)
+        }
+        idx += 1u64
+    }
+    let left: Vec<(Value, Value)> = sort_object_entries(move left_in)
+    let right: Vec<(Value, Value)> = sort_object_entries(move right_in)
+    let out: Vec<(Value, Value)> = Vec.with_capacity(n)
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    let ln: u64 = left.len()
+    let rn: u64 = right.len()
+    while li < ln && ri < rn {
+        let c: Ordering = value_cmp(left[li].0, right[ri].0)
+        if c is .Greater {
+            let r_item: (Value, Value) = replace_entry(mut right, ri, (Value.Null, Value.Null))
+            out.push(move r_item)
+            ri += 1u64
+        } else {
+            let l_item: (Value, Value) = replace_entry(mut left, li, (Value.Null, Value.Null))
+            out.push(move l_item)
+            li += 1u64
+        }
+    }
+    while li < ln {
+        let l_item: (Value, Value) = replace_entry(mut left, li, (Value.Null, Value.Null))
+        out.push(move l_item)
+        li += 1u64
+    }
+    while ri < rn {
+        let r_item: (Value, Value) = replace_entry(mut right, ri, (Value.Null, Value.Null))
+        out.push(move r_item)
+        ri += 1u64
+    }
+    out
+}
+
+/// Builds a canonically sorted Rego `Value.Object` (last value wins on duplicate keys).
+pub fn Value.make_object(move entries: Vec<(Value, Value)>) -> Value {
+    if entries.len() <= 1u64 {
+        return Value.Object(move entries)
+    }
+    let sorted: Vec<(Value, Value)> = sort_object_entries(move entries)
+    let dedup: Vec<(Value, Value)> = Vec.with_capacity(sorted.len())
+    for pair in move sorted {
+        if dedup.is_empty() {
+            dedup.push(move pair)
+        } else {
+            let last_idx: u64 = dedup.len() - 1u64
+            if value_cmp(dedup[last_idx].0, pair.0) is .Equal {
+                let _ = replace_entry(mut dedup, last_idx, move pair)
+            } else {
+                dedup.push(move pair)
+            }
+        }
+    }
+    Value.Object(move dedup)
+}
+
+/// Binary search in a sorted `Vec<Value>`, returning `(found, index)`.
+priv fn bsearch_values(xs: [Value], target: Value) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match value_cmp(xs[mid], target) {
+            .Less => lo = mid + 1u64,
+            .Greater => hi = mid,
+            .Equal => return (true, mid),
+        }
+    }
+    (false, lo)
+}
+
+/// Binary search in sorted object entries by key, returning `(found, index)`.
+priv fn bsearch_object(entries: Vec<(Value, Value)>, key: Value) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        match value_cmp(entries[mid].0, key) {
+            .Less => lo = mid + 1u64,
+            .Greater => hi = mid,
+            .Equal => return (true, mid),
+        }
+    }
+    (false, lo)
+}
+
+/// Binary search in sorted object entries by string key without allocating a `Value`.
+priv fn bsearch_object_str(entries: Vec<(Value, Value)>, key: str) -> (bool, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let rk: u8 = type_rank(entries[mid].0)
+        if rk < 4u8 {
+            lo = mid + 1u64
+        } else if rk > 4u8 {
+            hi = mid
+        } else {
+            match entries[mid].0 {
+                .String(s) => match std.text.cmp(s, key) {
+                    .Less => lo = mid + 1u64,
+                    .Greater => hi = mid,
+                    .Equal => return (true, mid),
+                },
+                _ => hi = mid,
+            }
+        }
+    }
+    (false, lo)
+}
+
+pub fn Value.set_contains(v: Value, item: Value) -> bool {
+    match v {
+        .Set(xs) => {
+            let (found, _) = bsearch_values(xs.view_of(), item)
+            found
+        },
+        _ => false,
+    }
+}
+
+pub fn Value.set_insert(mut v: Value, move item: Value) {
+    let old: Value = std.mem.replace(mut v, Value.Null)
+    match old {
+        .Set(xs) => {
+            let (found, idx) = bsearch_values(xs.view_of(), item)
+            if !found {
+                let n: u64 = xs.len()
+                xs.push(move item)
+                let j: u64 = n
+                while j > idx {
+                    let cur: Value = replace_val(mut xs, j, Value.Null)
+                    let prev: Value = replace_val(mut xs, j - 1u64, move cur)
+                    let _ = replace_val(mut xs, j, move prev)
+                    j -= 1u64
+                }
+            }
+            v = Value.Set(move xs)
+        },
+        other => v = other,
+    }
+}
+
+pub fn set_union(a: Value, b: Value) -> Option<Value> {
+    match (a, b) {
+        (.Set(xs), .Set(ys)) => {
+            let out: Vec<Value> = Vec.with_capacity(xs.len() + ys.len())
+            let i: u64 = 0u64
+            let j: u64 = 0u64
+            while i < xs.len() && j < ys.len() {
+                match value_cmp(xs[i], ys[j]) {
+                    .Less => { out.push(xs[i].clone()); i += 1u64 },
+                    .Greater => { out.push(ys[j].clone()); j += 1u64 },
+                    .Equal => { out.push(xs[i].clone()); i += 1u64; j += 1u64 },
+                }
+            }
+            while i < xs.len() { out.push(xs[i].clone()); i += 1u64 }
+            while j < ys.len() { out.push(ys[j].clone()); j += 1u64 }
+            .Some(Value.Set(move out))
+        },
+        _ => .None,
+    }
+}
+
+pub fn set_intersection(a: Value, b: Value) -> Option<Value> {
+    match (a, b) {
+        (.Set(xs), .Set(ys)) => {
+            let cap: u64 = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+            let out: Vec<Value> = Vec.with_capacity(cap)
+            let i: u64 = 0u64
+            let j: u64 = 0u64
+            while i < xs.len() && j < ys.len() {
+                match value_cmp(xs[i], ys[j]) {
+                    .Less => i += 1u64,
+                    .Greater => j += 1u64,
+                    .Equal => { out.push(xs[i].clone()); i += 1u64; j += 1u64 },
+                }
+            }
+            .Some(Value.Set(move out))
+        },
+        _ => .None,
+    }
+}
+
+pub fn set_difference(a: Value, b: Value) -> Option<Value> {
+    match (a, b) {
+        (.Set(xs), .Set(ys)) => {
+            let out: Vec<Value> = Vec.with_capacity(xs.len())
+            let i: u64 = 0u64
+            let j: u64 = 0u64
+            while i < xs.len() && j < ys.len() {
+                match value_cmp(xs[i], ys[j]) {
+                    .Less => { out.push(xs[i].clone()); i += 1u64 },
+                    .Greater => j += 1u64,
+                    .Equal => { i += 1u64; j += 1u64 },
+                }
+            }
+            while i < xs.len() { out.push(xs[i].clone()); i += 1u64 }
+            .Some(Value.Set(move out))
+        },
+        _ => .None,
+    }
+}
+
+pub fn Value.object_get(v: Value, key: Value) -> Option<Value> {
+    match v {
+        .Object(entries) => {
+            let (found, idx) = bsearch_object(entries, key)
+            if found { .Some(entries[idx].1.clone()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn Value.object_get_str(v: Value, key: str) -> Option<Value> {
+    match v {
+        .Object(entries) => {
+            let (found, idx) = bsearch_object_str(entries, key)
+            if found { .Some(entries[idx].1.clone()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+pub fn Value.object_contains_key(v: Value, key: Value) -> bool {
+    match v {
+        .Object(entries) => {
+            let (found, _) = bsearch_object(entries, key)
+            found
+        },
+        _ => false,
+    }
+}
+
+pub fn Value.object_insert(mut v: Value, move key: Value, move val: Value) {
+    let old: Value = std.mem.replace(mut v, Value.Null)
+    match old {
+        .Object(entries) => {
+            let (found, idx) = bsearch_object(entries, key)
+            if found {
+                let _ = replace_entry(mut entries, idx, (move key, move val))
+            } else {
+                let n: u64 = entries.len()
+                entries.push((move key, move val))
+                let j: u64 = n
+                while j > idx {
+                    let cur: (Value, Value) = replace_entry(mut entries, j, (Value.Null, Value.Null))
+                    let prev: (Value, Value) = replace_entry(mut entries, j - 1u64, move cur)
+                    let _ = replace_entry(mut entries, j, move prev)
+                    j -= 1u64
+                }
+            }
+            v = Value.Object(move entries)
+        },
+        other => v = other,
+    }
+}
+
+pub fn Value.object_insert_str(mut v: Value, key: str, move val: Value) {
+    v.object_insert(Value.String(key.clone()), move val)
+}
+
+pub fn Value.object_remove(mut v: Value, key: Value) {
+    let old: Value = std.mem.replace(mut v, Value.Null)
+    match old {
+        .Object(entries) => {
+            let (found, idx) = bsearch_object(entries, key)
+            if found {
+                let n: u64 = entries.len()
+                let j: u64 = idx
+                while j + 1u64 < n {
+                    let next_item: (Value, Value) = replace_entry(mut entries, j + 1u64, (Value.Null, Value.Null))
+                    let _ = replace_entry(mut entries, j, move next_item)
+                    j += 1u64
+                }
+                let _ = entries.pop() ?? (Value.Null, Value.Null)
+            }
+            v = Value.Object(move entries)
+        },
+        other => v = other,
+    }
+}
+
+/// Deep-merges `patch` into `base` (for `Engine.add_data` merging multiple data documents).
+/// Fails with `RegoError.ConflictError` if a non-object key collides with a different value.
+pub fn merge_data(mut base: Value, move patch: Value) fails { RegoError } {
+    if patch is .Undefined {
+        return
+    }
+    let old_base: Value = std.mem.replace(mut base, Value.Null)
+    match old_base {
+        .Object(b_entries) => {
+            match patch {
+                .Object(p_entries) => {
+                    let res: Value = Value.Object(move b_entries)
+                    for pair in move p_entries {
+                        let k: Value = pair.0
+                        let pv: Value = pair.1
+                        if res.object_get(k) is .Some(existing) {
+                            if existing is .Object(_) && pv is .Object(_) {
+                                let merged: Value = existing
+                                merge_data(mut merged, move pv)?
+                                res.object_insert(move k, move merged)
+                            } else {
+                                res.object_insert(move k, move pv)
+                            }
+                        } else {
+                            res.object_insert(move k, move pv)
+                        }
+                    }
+                    base = move res
+                },
+                other => {
+                    base = move other
+                },
+            }
+        },
+        _ => {
+            base = move patch
+        },
+    }
+}
+
+// --- JSON Serialization ---
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower((b >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((b & 15u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn write_json_into(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Undefined => out.push_str("null"),
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int(i) => out.push_i64(i),
+        .Float(f) => {
+            if !f.is_finite() {
+                out.push_str("null")
+            } else {
+                let s: str = "$f"
+                out.push_str(s)
+            }
+        },
+        .String(s) => push_json_escaped(mut out, s),
+        .Array(xs) => {
+            out.push_byte('[')
+            for i in 0u64..xs.len() {
+                if i > 0u64 { out.push_byte(',') }
+                write_json_into(xs[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Set(xs) => {
+            out.push_byte('[')
+            for i in 0u64..xs.len() {
+                if i > 0u64 { out.push_byte(',') }
+                write_json_into(xs[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object(entries) => {
+            out.push_byte('{')
+            for i in 0u64..entries.len() {
+                if i > 0u64 { out.push_byte(',') }
+                match entries[i].0 {
+                    .String(ks) => push_json_escaped(mut out, ks),
+                    other => {
+                        let ks: str = other.to_json()
+                        push_json_escaped(mut out, ks)
+                    },
+                }
+                out.push_byte(':')
+                write_json_into(entries[i].1, mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Serializes a Rego `Value` to canonical JSON text (`Set` serializes as a sorted JSON array).
+pub fn Value.to_json(v: Value) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_json_into(v, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// --- RFC 8259 JSON Parser ---
+
+@derive(Copy)
+priv struct JsonParser {
+    priv pos: u64,
+    priv depth: u64,
+}
+
+priv fn jp_skip_ws(bs: [u8], mut p: JsonParser) {
+    let n: u64 = bs.len
+    while p.pos < n {
+        let b: u8 = bs[p.pos]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jp_parse_hex4(bs: [u8], mut p: JsonParser) -> u32 fails { RegoError } {
+    if p.pos + 4u64 > bs.len {
+        fail RegoError.json("truncated \\uXXXX escape at byte ${p.pos}")
+    }
+    let val: u32 = 0u32
+    for _ in 0u64..4u64 {
+        let nib: u8 = std.enc.HEX_VALUES[bs[p.pos].to_u64()]
+        if nib >= 16u8 {
+            fail RegoError.json("invalid hex digit in \\u escape at byte ${p.pos}")
+        }
+        val = (val << 4u32) | nib.to_u32()
+        p.pos += 1u64
+    }
+    val
+}
+
+priv fn jp_push_scalar_utf8(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn jp_parse_string(bs: [u8], mut p: JsonParser) -> str fails { RegoError } {
+    if p.pos >= bs.len || bs[p.pos] != '"' {
+        fail RegoError.json("expected '\"' at byte ${p.pos}")
+    }
+    p.pos += 1u64
+    let n: u64 = bs.len
+    let start: u64 = p.pos
+    // Fast path: scan for unescaped ASCII/UTF-8 string with no backslashes
+    let has_escape: bool = false
+    while p.pos < n {
+        let b: u8 = bs[p.pos]
+        if b == '"' {
+            let slice: [u8] = bs[start..p.pos]
+            p.pos += 1u64
+            if !has_escape {
+                return std.text.from_utf8_slice(slice) catch {
+                    std.Malformed {} => fail RegoError.json("invalid UTF-8 in JSON string"),
+                }
+            }
+            break
+        }
+        if b == '\\' {
+            has_escape = true
+            break
+        }
+        if b < 32u8 {
+            fail RegoError.json("unescaped control character in JSON string at byte ${p.pos}")
+        }
+        p.pos += 1u64
+    }
+    if !has_escape {
+        fail RegoError.json("unterminated JSON string")
+    }
+    // Slow path with escape decoding
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.pos - start + 16u64)
+    out.push_bytes(bs[start..p.pos])
+    while p.pos < n {
+        let b: u8 = bs[p.pos]
+        if b == '"' {
+            p.pos += 1u64
+            return out.to_str() catch {
+                std.Malformed {} => fail RegoError.json("invalid UTF-8 in JSON string"),
+            }
+        }
+        if b == '\\' {
+            p.pos += 1u64
+            if p.pos >= n {
+                fail RegoError.json("unterminated escape sequence in JSON string")
+            }
+            let esc: u8 = bs[p.pos]
+            p.pos += 1u64
+            if esc == '"' { out.push_byte('"') }
+            else if esc == '\\' { out.push_byte('\\') }
+            else if esc == '/' { out.push_byte('/') }
+            else if esc == 'b' { out.push_byte(8u8) }
+            else if esc == 'f' { out.push_byte(12u8) }
+            else if esc == 'n' { out.push_byte('\n') }
+            else if esc == 'r' { out.push_byte('\r') }
+            else if esc == 't' { out.push_byte('\t') }
+            else if esc == 'u' {
+                let hi: u32 = jp_parse_hex4(bs, mut p)?
+                if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                    if p.pos + 2u64 > n || bs[p.pos] != '\\' || bs[p.pos + 1u64] != 'u' {
+                        fail RegoError.json("unpaired high surrogate in JSON string")
+                    }
+                    p.pos += 2u64
+                    let lo: u32 = jp_parse_hex4(bs, mut p)?
+                    if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                        fail RegoError.json("invalid low surrogate in JSON string")
+                    }
+                    let cp: u32 = 0x10000u32 + (((hi - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                    jp_push_scalar_utf8(mut out, cp)
+                } else if hi >= 0xDC00u32 && hi <= 0xDFFFu32 {
+                    fail RegoError.json("unpaired low surrogate in JSON string")
+                } else {
+                    jp_push_scalar_utf8(mut out, hi)
+                }
+            } else {
+                fail RegoError.json("invalid JSON escape character at byte ${p.pos}")
+            }
+        } else if b < 32u8 {
+            fail RegoError.json("unescaped control character in JSON string at byte ${p.pos}")
+        } else {
+            out.push_byte(b)
+            p.pos += 1u64
+        }
+    }
+    fail RegoError.json("unterminated JSON string")
+}
+
+priv fn jp_parse_number(bs: [u8], mut p: JsonParser) -> Value fails { RegoError } {
+    let n: u64 = bs.len
+    let start: u64 = p.pos
+    let is_float: bool = false
+    if p.pos < n && bs[p.pos] == '-' {
+        p.pos += 1u64
+    }
+    if p.pos >= n {
+        fail RegoError.json("expected digit in JSON number at byte ${p.pos}")
+    }
+    if bs[p.pos] == '0' {
+        p.pos += 1u64
+        if p.pos < n && bs[p.pos] >= '0' && bs[p.pos] <= '9' {
+            fail RegoError.json("leading zero in JSON number at byte $start")
+        }
+    } else if bs[p.pos] >= '1' && bs[p.pos] <= '9' {
+        while p.pos < n && bs[p.pos] >= '0' && bs[p.pos] <= '9' {
+            p.pos += 1u64
+        }
+    } else {
+        fail RegoError.json("invalid JSON number at byte $start")
+    }
+    if p.pos < n && bs[p.pos] == '.' {
+        is_float = true
+        p.pos += 1u64
+        if p.pos >= n || bs[p.pos] < '0' || bs[p.pos] > '9' {
+            fail RegoError.json("expected fractional digits in JSON number at byte ${p.pos}")
+        }
+        while p.pos < n && bs[p.pos] >= '0' && bs[p.pos] <= '9' {
+            p.pos += 1u64
+        }
+    }
+    if p.pos < n && (bs[p.pos] == 'e' || bs[p.pos] == 'E') {
+        is_float = true
+        p.pos += 1u64
+        if p.pos < n && (bs[p.pos] == '+' || bs[p.pos] == '-') {
+            p.pos += 1u64
+        }
+        if p.pos >= n || bs[p.pos] < '0' || bs[p.pos] > '9' {
+            fail RegoError.json("expected exponent digits in JSON number at byte ${p.pos}")
+        }
+        while p.pos < n && bs[p.pos] >= '0' && bs[p.pos] <= '9' {
+            p.pos += 1u64
+        }
+    }
+    let slice: [u8] = bs[start..p.pos]
+    let num_str: str = std.text.from_utf8_slice(slice) catch {
+        std.Malformed {} => fail RegoError.json("invalid UTF-8 in JSON number"),
+    }
+    if !is_float {
+        let parsed_i: Option<i64> = try {
+            .Some(std.num.parse_i64(num_str)?)
+        } catch {
+            std.Malformed {} => .None,
+            std.Overflow {} => .None,
+        }
+        if parsed_i is .Some(i) {
+            return Value.Int(i)
+        }
+    }
+    let f: f64 = try {
+        std.num.parse_f64(num_str)?
+    } catch {
+        std.Malformed {} => fail RegoError.json("invalid JSON number '$num_str'"),
+    }
+    if !f.is_finite() {
+        fail RegoError.json("non-finite JSON number '$num_str'")
+    }
+    Value.Float(f)
+}
+
+priv fn jp_expect_lit(bs: [u8], mut p: JsonParser, lit: str) fails { RegoError } {
+    let lb: [u8] = lit
+    if p.pos + lb.len > bs.len {
+        fail RegoError.json("unexpected EOF expecting '$lit'")
+    }
+    for i in 0u64..lb.len {
+        if bs[p.pos + i] != lb[i] {
+            fail RegoError.json("expected '$lit' at byte ${p.pos}")
+        }
+    }
+    p.pos += lb.len
+}
+
+priv fn jp_parse_value(bs: [u8], mut p: JsonParser) -> Value fails { RegoError } {
+    jp_skip_ws(bs, mut p)
+    if p.pos >= bs.len {
+        fail RegoError.json("unexpected end of JSON input")
+    }
+    let b: u8 = bs[p.pos]
+    if b == 'n' {
+        jp_expect_lit(bs, mut p, "null")?
+        return Value.Null
+    }
+    if b == 't' {
+        jp_expect_lit(bs, mut p, "true")?
+        return Value.Bool(true)
+    }
+    if b == 'f' {
+        jp_expect_lit(bs, mut p, "false")?
+        return Value.Bool(false)
+    }
+    if b == '"' {
+        let s: str = jp_parse_string(bs, mut p)?
+        return Value.String(move s)
+    }
+    if b == '[' {
+        if p.depth >= MAX_DEPTH {
+            fail RegoError.depth_limit(MAX_DEPTH)
+        }
+        p.depth += 1u64
+        p.pos += 1u64
+        jp_skip_ws(bs, mut p)
+        let items: Vec<Value> = Vec.new()
+        if p.pos < bs.len && bs[p.pos] == ']' {
+            p.pos += 1u64
+            p.depth -= 1u64
+            return Value.Array(move items)
+        }
+        while true {
+            let item: Value = jp_parse_value(bs, mut p)?
+            items.push(move item)
+            jp_skip_ws(bs, mut p)
+            if p.pos >= bs.len {
+                fail RegoError.json("unterminated JSON array")
+            }
+            if bs[p.pos] == ']' {
+                p.pos += 1u64
+                p.depth -= 1u64
+                return Value.Array(move items)
+            }
+            if bs[p.pos] != ',' {
+                fail RegoError.json("expected ',' or ']' in JSON array at byte ${p.pos}")
+            }
+            p.pos += 1u64
+        }
+    }
+    if b == '{' {
+        if p.depth >= MAX_DEPTH {
+            fail RegoError.depth_limit(MAX_DEPTH)
+        }
+        p.depth += 1u64
+        p.pos += 1u64
+        jp_skip_ws(bs, mut p)
+        let entries: Vec<(Value, Value)> = Vec.new()
+        if p.pos < bs.len && bs[p.pos] == '}' {
+            p.pos += 1u64
+            p.depth -= 1u64
+            return Value.Object(move entries)
+        }
+        while true {
+            jp_skip_ws(bs, mut p)
+            let key: str = jp_parse_string(bs, mut p)?
+            jp_skip_ws(bs, mut p)
+            if p.pos >= bs.len || bs[p.pos] != ':' {
+                fail RegoError.json("expected ':' in JSON object at byte ${p.pos}")
+            }
+            p.pos += 1u64
+            let val: Value = jp_parse_value(bs, mut p)?
+            entries.push((Value.String(move key), move val))
+            jp_skip_ws(bs, mut p)
+            if p.pos >= bs.len {
+                fail RegoError.json("unterminated JSON object")
+            }
+            if bs[p.pos] == '}' {
+                p.pos += 1u64
+                p.depth -= 1u64
+                return Value.make_object(move entries)
+            }
+            if bs[p.pos] != ',' {
+                fail RegoError.json("expected ',' or '}' in JSON object at byte ${p.pos}")
+            }
+            p.pos += 1u64
+        }
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        return jp_parse_number(bs, mut p)?
+    }
+    fail RegoError.json("unexpected character in JSON at byte ${p.pos}")
+}
+
+/// Parses a strict RFC 8259 JSON string into a canonical Rego `Value`.
+pub fn Value.from_json(json_str: str) -> Value fails { RegoError } {
+    let bs: [u8] = json_str
+    let p: JsonParser = JsonParser { pos: 0u64, depth: 0u64 }
+    let v: Value = jp_parse_value(bs, mut p)?
+    jp_skip_ws(bs, mut p)
+    if p.pos < bs.len {
+        fail RegoError.json("trailing data in JSON at byte ${p.pos}")
+    }
+    v
+}

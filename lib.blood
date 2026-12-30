@@ -1,0 +1,33 @@
+/// Open Policy Agent (OPA) Rego v0/v1 policy language engine in pure Blood (`v0.0.26`).
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, freestanding `wasm32-unknown-unknown` compatible.
+///
+/// Quick start:
+/// ```blood
+/// let eng: rego.Engine = rego.Engine.new()
+/// let _ = eng.add_policy("authz.rego", "package authz\ndefault allow := false\nallow if { input.role == \"admin\" }")?
+/// eng.set_input_json("{\"role\":\"admin\"}")?
+/// let allowed: bool = eng.eval_bool_query("data.authz.allow")?
+/// ```
+namespace rego
+
+/// Structured request for one-shot policy evaluation via `eval_once`.
+pub struct EvalRequest {
+    pub policy: str,
+    pub query: str,
+    pub data_json: str = "",
+    pub input_json: str = "",
+}
+
+/// Convenience one-shot helper: evaluates `req.query` against a single policy, optional JSON data, and optional JSON input.
+pub fn eval_once(req: EvalRequest) -> QueryResults fails { RegoError } {
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("policy.rego", req.policy)?
+    if !req.data_json.is_empty() {
+        eng.add_data_json(req.data_json)?
+    }
+    if !req.input_json.is_empty() {
+        eng.set_input_json(req.input_json)?
+    }
+    eng.eval_query(req.query)?
+}

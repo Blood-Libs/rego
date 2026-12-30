@@ -1,0 +1,171 @@
+/// Tests for `Value` canonical ordering, equality, set/object invariants, data merge, and JSON codec.
+namespace rego
+
+test "value canonical total ordering follows OPA spec" {
+    // Null < Bool < Number < String < Array < Object < Set
+    let ordered: Vec<Value> = [
+        Value.Null,
+        Value.Bool(false),
+        Value.Bool(true),
+        Value.Int(-100i64),
+        Value.Float(-1.5),
+        Value.Int(0i64),
+        Value.Float(0.5),
+        Value.Int(1i64),
+        Value.Float(2.5),
+        Value.String(""),
+        Value.String("a"),
+        Value.String("b"),
+        Value.empty_array(),
+        Value.array([Value.Int(1i64)]),
+        Value.array([Value.Int(1i64), Value.Int(2i64)]),
+        Value.empty_object(),
+        Value.make_object([(Value.String("a"), Value.Int(1i64))]),
+        Value.make_object([(Value.String("b"), Value.Int(1i64))]),
+        Value.empty_set(),
+        Value.make_set([Value.Int(1i64)]),
+        Value.make_set([Value.Int(1i64), Value.Int(2i64)]),
+    ]
+    for i in 0u64..ordered.len() {
+        assert value_cmp(ordered[i], ordered[i]) is .Equal
+        assert ordered[i] == ordered[i]
+        for j in (i + 1u64)..ordered.len() {
+            assert value_cmp(ordered[i], ordered[j]) is .Less
+            assert value_cmp(ordered[j], ordered[i]) is .Greater
+            assert ordered[i] != ordered[j]
+        }
+    }
+}
+
+test "value exact int-float equality and precision above 2^53" {
+    assert Value.Int(1i64) == Value.Float(1.0)
+    assert Value.Int(0i64) == Value.Float(-0.0)
+    assert Value.Int(-42i64) == Value.Float(-42.0)
+    assert value_cmp(Value.Int(5i64), Value.Float(5.5)) is .Less
+    assert value_cmp(Value.Int(-5i64), Value.Float(-5.5)) is .Greater
+
+    // 2^53 + 1 must NOT compare equal to 2^53 as f64
+    let two53: f64 = 9007199254740992.0
+    let two53_i: i64 = 9007199254740992i64
+    let two53_p1: i64 = 9007199254740993i64
+    assert Value.Int(two53_i) == Value.Float(two53)
+    assert Value.Int(two53_p1) != Value.Float(two53)
+    assert value_cmp(Value.Int(two53_p1), Value.Float(two53)) is .Greater
+    assert value_cmp(Value.Int(std.i64.MAX), Value.Float(9223372036854775808.0)) is .Less
+    assert value_cmp(Value.Int(std.i64.MIN), Value.Float(-9223372036854775808.0)) is .Equal
+}
+
+test "value sets deduplicate and sort canonically including int/float equivalence" {
+    let s: Value = Value.make_set([
+        Value.String("b"),
+        Value.Int(1i64),
+        Value.Float(1.0),
+        Value.String("a"),
+        Value.Bool(true),
+        Value.Int(2i64),
+    ])
+    assert s.set_contains(Value.Int(1i64))
+    assert s.set_contains(Value.Float(1.0))
+    assert s.set_contains(Value.String("a"))
+    assert !s.set_contains(Value.Int(99i64))
+    match s {
+        .Set(xs) => {
+            assert xs.len() == 5u64
+            assert xs[0] == Value.Bool(true)
+            assert xs[1] == Value.Int(1i64)
+            assert xs[2] == Value.Int(2i64)
+            assert xs[3] == Value.String("a")
+            assert xs[4] == Value.String("b")
+        },
+        _ => assert false,
+    }
+}
+
+test "value objects support arbitrary value keys in canonical order" {
+    let obj: Value = Value.make_object([
+        (Value.String("z"), Value.Int(1i64)),
+        (Value.Int(10i64), Value.String("ten")),
+        (Value.Bool(false), Value.String("no")),
+        (Value.array([Value.Int(1i64), Value.Int(2i64)]), Value.String("pair")),
+        (Value.String("z"), Value.Int(2i64)), // duplicate key: last wins
+    ])
+    assert obj.object_get(Value.Int(10i64)) == .Some(Value.String("ten"))
+    assert obj.object_get(Value.Float(10.0)) == .Some(Value.String("ten"))
+    assert obj.object_get(Value.Bool(false)) == .Some(Value.String("no"))
+    assert obj.object_get(Value.array([Value.Int(1i64), Value.Int(2i64)])) == .Some(Value.String("pair"))
+    assert obj.object_get_str("z") == .Some(Value.Int(2i64))
+
+    obj.object_remove(Value.Int(10i64))
+    assert obj.object_get(Value.Int(10i64)) is .None
+}
+
+test "value json round-trip with unicode escapes and surrogate pairs" {
+    let raw: str = "{\"arr\":[1,-2,3.5,true,false,null],\"esc\":\"a\\nb\\t\\\"c\\\\d\\u0041\\uD83D\\uDE00\",\"nested\":{\"k\":\"v\"}}"
+    let v: Value = Value.from_json(raw)?
+    assert v.object_get_str("nested") is .Some(_)
+    let esc_val: Option<Value> = v.object_get_str("esc")
+    assert esc_val == .Some(Value.String("a\nb\t\"c\\dA😀"))
+
+    let out: str = v.to_json()
+    let reparsed: Value = Value.from_json(out)?
+    assert reparsed == v
+}
+
+test "value json rejects malformed input and enforces depth guard" {
+    let bad_leading_zero: Result<Value, RegoError> = try { Value.from_json("01")? }
+    assert bad_leading_zero.is_err()
+
+    let bad_trailing: Result<Value, RegoError> = try { Value.from_json("123 456")? }
+    assert bad_trailing.is_err()
+
+    let bad_ctrl: Result<Value, RegoError> = try { Value.from_json("\"a\nb\"")? }
+    assert bad_ctrl.is_err()
+
+    let bad_surrogate: Result<Value, RegoError> = try { Value.from_json("\"\\uD800\"")? }
+    assert bad_surrogate.is_err()
+
+    // Exceed MAX_DEPTH (128)
+    let deep: str = ""
+    for _ in 0u64..140u64 { deep.push("[") }
+    deep.push("1")
+    for _ in 0u64..140u64 { deep.push("]") }
+    let deep_res: Result<Value, RegoError> = try { Value.from_json(deep)? }
+    assert deep_res is .Err(.DepthLimitExceeded { .. })
+}
+
+test "value truthiness matches Rego semantics" {
+    assert !Value.Undefined.is_truthy()
+    assert !Value.Bool(false).is_truthy()
+    assert Value.Bool(true).is_truthy()
+    assert Value.Null.is_truthy()
+    assert Value.Int(0i64).is_truthy()
+    assert Value.String("").is_truthy()
+    assert Value.empty_array().is_truthy()
+    assert Value.empty_object().is_truthy()
+    assert Value.empty_set().is_truthy()
+}
+
+test "value large object triggers merge sort canonical order and duplicate last-wins" {
+    let entries: Vec<(Value, Value)> = Vec.new()
+    // 25 keys inserted in reverse/mixed order (> 16 insertion-sort threshold)
+    let i: i64 = 24i64
+    while i >= 0i64 {
+        entries.push((Value.Int(i), Value.Int(i * 10i64)))
+        i -= 1i64
+    }
+    entries.push((Value.Int(7i64), Value.Int(777i64)))
+    entries.push((Value.Int(0i64), Value.Int(999i64)))
+    let obj: Value = Value.make_object(move entries)
+    match obj {
+        .Object(es) => {
+            assert es.len() == 25u64
+            assert es[0].0 == Value.Int(0i64)
+            assert es[0].1 == Value.Int(999i64)
+            assert es[7].0 == Value.Int(7i64)
+            assert es[7].1 == Value.Int(777i64)
+            assert es[24].0 == Value.Int(24i64)
+            assert es[24].1 == Value.Int(240i64)
+        },
+        _ => assert false,
+    }
+}

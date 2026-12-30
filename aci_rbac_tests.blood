@@ -1,0 +1,87 @@
+/// Integration tests porting real-world Microsoft ACI Confidential Containers policies
+/// (from `_upstream/regorus/tests/aci/`) and production multi-tenant RBAC/ABAC/CIDR/JWT policies.
+namespace rego
+
+priv fn aci_api_rego() -> str {
+    "package api\nversion := \"0.10.0\"\nenforcement_points := {\n    \"mount_device\": {\"introducedVersion\": \"0.1.0\", \"default_results\": {\"allowed\": false}},\n    \"mount_overlay\": {\"introducedVersion\": \"0.1.0\", \"default_results\": {\"allowed\": false}},\n    \"unmount_device\": {\"introducedVersion\": \"0.2.0\", \"default_results\": {\"allowed\": true}},\n    \"scratch_mount\": {\"introducedVersion\": \"0.10.0\", \"default_results\": {\"allowed\": true}},\n}\n"
+}
+
+priv fn aci_policy_rego() -> str {
+    "package policy\napi_version := \"0.10.0\"\nframework_version := \"0.3.0\"\ncontainers := [\n    {\n        \"command\": [\"rustc\", \"--help\"],\n        \"env_rules\": [\n            {\"pattern\": `PATH=/usr/local/cargo/bin:/usr/bin`, \"strategy\": \"string\", \"required\": true},\n            {\"pattern\": `PREFIX_.+=.+`, \"strategy\": \"re2\", \"required\": false},\n        ],\n        \"layers\": [\n            \"fe84c9d5bfddd07a2624d00333cf13c1a9c941f3a261f13ead44fc6a93bc0e7a\",\n            \"4dedae42847c704da891a28c25d32201a1ae440bce2aecccfa8e6f03b97a6a6c\",\n            \"1b80f120dbd88e4355d6241b519c3e25290215c469516b49dece9cf07175a766\",\n        ],\n        \"allow_elevated\": true,\n        \"working_dir\": \"/app/work\",\n    },\n    {\n        \"command\": [\"/pause\"],\n        \"env_rules\": [{\"pattern\": `TERM=xterm`, \"strategy\": \"string\", \"required\": false}],\n        \"layers\": [\"16b514057a06ad665f92c02863aca074fd5976c755d26bff16365299169e8415\"],\n        \"allow_elevated\": false,\n        \"working_dir\": \"/\",\n    },\n]\nallow_unencrypted_scratch := false\nmount_device := data.framework.mount_device\nunmount_device := data.framework.unmount_device\nmount_overlay := data.framework.mount_overlay\nscratch_mount := data.framework.scratch_mount\n"
+}
+
+priv fn aci_framework_rego() -> str {
+    "package framework\nimport future.keywords.every\nimport future.keywords.in\n\nversion := \"0.3.0\"\n\ndevice_mounted(target) {\n    data.metadata.devices[target]\n}\n\ndefault deviceHash_ok := false\ndeviceHash_ok {\n    layer := data.policy.containers[_].layers[_]\n    input.deviceHash == layer\n}\n\ndefault mount_device := {\"allowed\": false}\nmount_device := {\"metadata\": [addDevice], \"allowed\": true} {\n    not device_mounted(input.target)\n    deviceHash_ok\n    addDevice := {\n        \"name\": \"devices\",\n        \"action\": \"add\",\n        \"key\": input.target,\n        \"value\": input.deviceHash,\n    }\n}\n\ndefault unmount_device := {\"allowed\": false}\nunmount_device := {\"metadata\": [removeDevice], \"allowed\": true} {\n    device_mounted(input.unmountTarget)\n    removeDevice := {\n        \"name\": \"devices\",\n        \"action\": \"remove\",\n        \"key\": input.unmountTarget,\n    }\n}\n\nlayerPaths_ok(layers) {\n    length := count(layers)\n    count(input.layerPaths) == length\n    every i, path in input.layerPaths {\n        layers[(length - i) - 1] == data.metadata.devices[path]\n    }\n}\n\ndefault overlay_exists := false\noverlay_exists {\n    data.metadata.matches[input.containerID]\n}\n\ndefault candidate_containers := []\ncandidate_containers := containers {\n    semver.compare(data.policy.framework_version, version) == 0\n    containers := [c | c := data.policy.containers[_]]\n}\n\ndefault mount_overlay := {\"allowed\": false}\nmount_overlay := {\"metadata\": [addMatches, addOverlayTarget], \"allowed\": true} {\n    not overlay_exists\n    containers := [container |\n        container := candidate_containers[_]\n        layerPaths_ok(container.layers)\n    ]\n    count(containers) > 0\n    addMatches := {\n        \"name\": \"matches\",\n        \"action\": \"add\",\n        \"key\": input.containerID,\n        \"value\": containers,\n    }\n    addOverlayTarget := {\n        \"name\": \"overlayTargets\",\n        \"action\": \"add\",\n        \"key\": input.target,\n        \"value\": true,\n    }\n}\n\ndefault scratch_mount := {\"allowed\": false}\nscratch_mount := {\"metadata\": [addScratch], \"allowed\": true} {\n    input.encrypted == true\n    addScratch := {\n        \"name\": \"scratch_mounts\",\n        \"action\": \"add\",\n        \"key\": input.target,\n        \"value\": {\"encrypted\": input.encrypted},\n    }\n}\n"
+}
+
+test "aci confidential container mount_device unmount_device mount_overlay and scratch_mount" {
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("api.rego", aci_api_rego())?
+    let _ = eng.add_policy("policy.rego", aci_policy_rego())?
+    let _ = eng.add_policy("framework.rego", aci_framework_rego())?
+
+    // 1. aci/mount_device allowed
+    eng.add_data_json("{\"metadata\":{}}")?
+    eng.set_input_json("{\"deviceHash\":\"1b80f120dbd88e4355d6241b519c3e25290215c469516b49dece9cf07175a766\",\"target\":\"/run/layers/p0-layer0\"}")?
+    let r1: Value = eng.eval_rule("data.policy.mount_device")?
+    assert r1.object_get_str("allowed") == .Some(Value.Bool(true))
+    assert r1.object_get_str("metadata") is .Some(.Array(_))
+
+    // 2. aci/mount_device denied on unknown hash
+    eng.set_input_json("{\"deviceHash\":\"0000000000000000\",\"target\":\"/run/layers/p0-layer0\"}")?
+    let r1_deny: Value = eng.eval_rule("data.policy.mount_device")?
+    assert r1_deny.object_get_str("allowed") == .Some(Value.Bool(false))
+
+    // 3. aci/mount_overlay allowed with reversed layerPaths verified by `every i, path in ...`
+    eng.clear_data()
+    eng.add_data_json("{\"metadata\":{\"devices\":{\"/run/layers/p0-layer0\":\"1b80f120dbd88e4355d6241b519c3e25290215c469516b49dece9cf07175a766\",\"/run/layers/p0-layer1\":\"4dedae42847c704da891a28c25d32201a1ae440bce2aecccfa8e6f03b97a6a6c\",\"/run/layers/p0-layer2\":\"fe84c9d5bfddd07a2624d00333cf13c1a9c941f3a261f13ead44fc6a93bc0e7a\"}}}")?
+    eng.set_input_json("{\"containerID\":\"container0\",\"layerPaths\":[\"/run/layers/p0-layer0\",\"/run/layers/p0-layer1\",\"/run/layers/p0-layer2\"],\"target\":\"/run/gcs/c/container0/rootfs\"}")?
+    let r2: Value = eng.eval_rule("data.policy.mount_overlay")?
+    assert r2.object_get_str("allowed") == .Some(Value.Bool(true))
+
+    // 4. aci/unmount_device allowed for mounted device
+    eng.set_input_json("{\"unmountTarget\":\"/run/layers/p0-layer0\"}")?
+    let r3: Value = eng.eval_rule("data.policy.unmount_device")?
+    assert r3.object_get_str("allowed") == .Some(Value.Bool(true))
+
+    // 5. aci/scratch_mount allowed when encrypted, denied when unencrypted
+    eng.set_input_json("{\"encrypted\":true,\"target\":\"/mnt/layer6\"}")?
+    let r4: Value = eng.eval_rule("data.policy.scratch_mount")?
+    assert r4.object_get_str("allowed") == .Some(Value.Bool(true))
+
+    eng.set_input_json("{\"encrypted\":false,\"target\":\"/mnt/layer6\"}")?
+    let r4_deny: Value = eng.eval_rule("data.policy.scratch_mount")?
+    assert r4_deny.object_get_str("allowed") == .Some(Value.Bool(false))
+}
+
+test "production multi-tenant RBAC ABAC CIDR regex and JWT payload policy" {
+    let policy: str = "package authz.api\nimport rego.v1\n\ndefault allow := false\n\n# Decode base64url JWT payload segment\nclaims := obj if {\n    parts := split(input.token, \".\")\n    count(parts) == 3\n    raw := base64url.decode(parts[1])\n    obj := json.unmarshal(raw)\n}\n\n# Resolve effective permissions for user's roles within tenant\nuser_perms contains perm if {\n    some role in claims.roles\n    some perm in data.roles[role]\n}\n\n# Check corporate CIDR allowlist\nin_allowed_network if {\n    some cidr in data.allowed_cidrs\n    net.cidr_contains(cidr, input.client_ip)\n}\n\n# Audit deny reasons\ndeny contains \"invalid_or_missing_token\" if {\n    not claims.sub\n}\ndeny contains \"cross_tenant_access\" if {\n    claims.tenant != input.resource.tenant\n}\ndeny contains \"ip_not_in_allowlist\" if {\n    not in_allowed_network\n}\ndeny contains \"missing_permission\" if {\n    not input.action in user_perms\n}\ndeny contains \"invalid_path\" if {\n    not regex.match(`^/v[0-9]+/[a-z0-9_-]+(/[a-z0-9_-]+)?$`, input.path)\n}\n\nallow if {\n    count(deny) == 0\n}\n"
+    let eng: Engine = Engine.new()
+    let _ = eng.add_policy("authz.rego", policy)?
+    eng.add_data_json("{\"roles\":{\"admin\":[\"read\",\"write\",\"delete\"],\"viewer\":[\"read\"]},\"allowed_cidrs\":[\"10.0.0.0/8\",\"2001:db8::/32\"]}")?
+
+    // Build base64url payload: {"sub":"u1","tenant":"acme","roles":["admin"]}
+    let payload_json: str = "{\"sub\":\"u1\",\"tenant\":\"acme\",\"roles\":[\"admin\"]}"
+    let pb: [u8] = payload_json
+    let tok_payload: str = std.enc.base64_str(pb, std.enc.Base64.UrlNoPad)
+    let token: str = "hdr.${tok_payload}.sig"
+
+    // Allowed request (IPv4)
+    eng.set_input_json("{\"token\":\"${token}\",\"client_ip\":\"10.42.1.7\",\"action\":\"write\",\"path\":\"/v1/orders/ord-99\",\"resource\":{\"tenant\":\"acme\"}}")?
+    assert eng.eval_bool_query("data.authz.api.allow")?
+    assert eng.eval_rule("data.authz.api.deny")? == Value.empty_set()
+
+    // Allowed request (IPv6)
+    eng.set_input_json("{\"token\":\"${token}\",\"client_ip\":\"2001:db8:cafe::1\",\"action\":\"delete\",\"path\":\"/v2/items\",\"resource\":{\"tenant\":\"acme\"}}")?
+    assert eng.eval_bool_query("data.authz.api.allow")?
+
+    // Denied: cross-tenant + untrusted IP + invalid path
+    eng.set_input_json("{\"token\":\"${token}\",\"client_ip\":\"198.51.100.5\",\"action\":\"write\",\"path\":\"/../etc/passwd\",\"resource\":{\"tenant\":\"other\"}}")?
+    assert !eng.eval_bool_query("data.authz.api.allow")?
+    let reasons: Value = eng.eval_rule("data.authz.api.deny")?
+    assert reasons == Value.make_set([
+        Value.String("cross_tenant_access"),
+        Value.String("invalid_path"),
+        Value.String("ip_not_in_allowlist"),
+    ])
+}

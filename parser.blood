@@ -1,0 +1,1156 @@
+/// Recursive-descent parser for OPA Rego v0 and v1 modules and standalone queries.
+/// Enforces `MAX_DEPTH` nesting guard and reports structured `RegoError.ParseError` spans.
+namespace rego
+
+priv struct Parser {
+    priv tokens: Vec<Token>,
+    priv pos: u64,
+    priv depth: u64,
+    priv is_v1: bool,
+    priv kw_if: bool,
+    priv kw_in: bool,
+    priv kw_contains: bool,
+    priv kw_every: bool,
+}
+
+priv fn Parser.new(move tokens: Vec<Token>) -> Parser {
+    Parser {
+        tokens: move tokens,
+        pos: 0u64,
+        depth: 0u64,
+        is_v1: false,
+        kw_if: false,
+        kw_in: false,
+        kw_contains: false,
+        kw_every: false,
+    }
+}
+
+priv fn Parser.peek_kind(p: Parser) -> view TokenKind {
+    p.tokens[p.pos].kind
+}
+
+priv fn Parser.peek_span(p: Parser) -> Span {
+    p.tokens[p.pos].span
+}
+
+priv fn Parser.peek_nl(p: Parser) -> bool {
+    p.tokens[p.pos].newline_before
+}
+
+priv fn Parser.peek_kind_at(p: Parser, delta: u64) -> view TokenKind {
+    let idx: u64 = p.pos + delta
+    if idx < p.tokens.len() {
+        p.tokens[idx].kind
+    } else {
+        p.tokens[p.tokens.len() - 1u64].kind
+    }
+}
+
+priv fn Parser.is_eof(p: Parser) -> bool {
+    p.tokens[p.pos].kind is .Eof
+}
+
+priv fn Parser.advance(mut p: Parser) -> Span {
+    let sp: Span = p.tokens[p.pos].span
+    if !(p.tokens[p.pos].kind is .Eof) {
+        p.pos += 1u64
+    }
+    sp
+}
+
+priv fn Parser.enter(mut p: Parser) fails { RegoError } {
+    if p.depth >= MAX_DEPTH {
+        fail RegoError.depth_limit(MAX_DEPTH)
+    }
+    p.depth += 1u64
+}
+
+priv fn Parser.leave(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+priv fn Parser.is_ident_named(p: Parser, name: str) -> bool {
+    match p.tokens[p.pos].kind {
+        .Ident(s) => s == name,
+        _ => false,
+    }
+}
+
+priv fn Parser.is_ident_at(p: Parser, delta: u64, name: str) -> bool {
+    let idx: u64 = p.pos + delta
+    if idx >= p.tokens.len() { return false }
+    match p.tokens[idx].kind {
+        .Ident(s) => s == name,
+        _ => false,
+    }
+}
+
+/// Reads any identifier or keyword name (valid after `.` and in `package`/`import` paths).
+priv fn Parser.expect_name(mut p: Parser, what: str) -> (str, Span) fails { RegoError } {
+    let sp: Span = p.peek_span()
+    let name: Option<str> = match p.tokens[p.pos].kind {
+        .Ident(s) => .Some(s.clone()),
+        .KwPackage => .Some("package"),
+        .KwImport => .Some("import"),
+        .KwAs => .Some("as"),
+        .KwDefault => .Some("default"),
+        .KwElse => .Some("else"),
+        .KwNot => .Some("not"),
+        .KwSome => .Some("some"),
+        .KwWith => .Some("with"),
+        .KwTrue => .Some("true"),
+        .KwFalse => .Some("false"),
+        .KwNull => .Some("null"),
+        _ => .None,
+    }
+    if name is .Some(n) {
+        let _ = p.advance()
+        (move n, sp)
+    } else {
+        fail RegoError.parse("expected $what", sp)
+    }
+}
+
+priv fn Parser.expect_ident(mut p: Parser, what: str) -> (str, Span) fails { RegoError } {
+    let sp: Span = p.peek_span()
+    match p.tokens[p.pos].kind {
+        .Ident(s) => {
+            let out: str = s.clone()
+            let _ = p.advance()
+            (move out, sp)
+        },
+        _ => fail RegoError.parse("expected $what", sp),
+    }
+}
+
+priv fn Parser.expect_lbrace(mut p: Parser) -> Span fails { RegoError } {
+    if p.peek_kind() is .LBrace { return p.advance() }
+    fail RegoError.parse("expected '{'", p.peek_span())
+}
+
+priv fn Parser.expect_rbrace(mut p: Parser) -> Span fails { RegoError } {
+    if p.peek_kind() is .RBrace { return p.advance() }
+    fail RegoError.parse("expected '}'", p.peek_span())
+}
+
+priv fn Parser.expect_rparen(mut p: Parser) -> Span fails { RegoError } {
+    if p.peek_kind() is .RParen { return p.advance() }
+    fail RegoError.parse("expected ')'", p.peek_span())
+}
+
+priv fn Parser.expect_rbracket(mut p: Parser) -> Span fails { RegoError } {
+    if p.peek_kind() is .RBracket { return p.advance() }
+    fail RegoError.parse("expected ']'", p.peek_span())
+}
+
+priv fn Parser.skip_semis(mut p: Parser) {
+    while p.peek_kind() is .Semi {
+        let _ = p.advance()
+    }
+}
+
+// --- Package & Import parsing ---
+
+priv fn parse_ref_path_strings(mut p: Parser, context: str) -> Vec<str> fails { RegoError } {
+    let parts: Vec<str> = Vec.new()
+    let (first, _) = p.expect_name(context)?
+    parts.push(move first)
+    while true {
+        if p.peek_kind() is .Dot {
+            let _ = p.advance()
+            let (seg, _) = p.expect_name(context)?
+            parts.push(move seg)
+        } else if (p.peek_kind() is .LBracket) && !p.peek_nl() {
+            let _ = p.advance()
+            let sp: Span = p.peek_span()
+            match p.tokens[p.pos].kind {
+                .StringLit(s) => {
+                    parts.push(s.clone())
+                    let _ = p.advance()
+                },
+                _ => fail RegoError.parse("expected string key in $context path", sp),
+            }
+            let _ = p.expect_rbracket()?
+        } else {
+            break
+        }
+    }
+    parts
+}
+
+priv fn parse_import(mut p: Parser) -> Import fails { RegoError } {
+    let start: Span = p.advance() // `import`
+    let path: Vec<str> = parse_ref_path_strings(mut p, "import path")?
+    let alias: Option<str> = .None
+    let end_sp: Span = p.peek_span()
+    if p.peek_kind() is .KwAs {
+        let _ = p.advance()
+        let (a, asp) = p.expect_ident("import alias")?
+        alias = .Some(move a)
+        end_sp = asp
+    }
+    // Track `import rego.v1` and `import future.keywords.*`
+    if path.len() == 2u64 && path[0] == "rego" && path[1] == "v1" {
+        p.is_v1 = true
+        p.kw_if = true
+        p.kw_in = true
+        p.kw_contains = true
+        p.kw_every = true
+    } else if path.len() >= 2u64 && path[0] == "future" && path[1] == "keywords" {
+        if path.len() == 2u64 {
+            p.kw_if = true
+            p.kw_in = true
+            p.kw_contains = true
+            p.kw_every = true
+        } else if path.len() == 3u64 {
+            if path[2] == "if" { p.kw_if = true }
+            else if path[2] == "in" { p.kw_in = true }
+            else if path[2] == "contains" { p.kw_contains = true }
+            else if path[2] == "every" { p.kw_every = true }
+        }
+    }
+    Import { path: move path, alias: move alias, span: Span.merge(start, end_sp) }
+}
+
+// --- Expression parsing ---
+
+/// Parses a single `with target as value` modifier (assumes `with` is next).
+priv fn parse_with_mod(mut p: Parser) -> WithMod fails { RegoError } {
+    let start: Span = p.advance() // `with`
+    let target: Vec<RefKey> = Vec.new()
+    let (root, root_sp) = p.expect_name("with target")?
+    target.push(RefKey.Dot { name: move root, span: root_sp })
+    while true {
+        if p.peek_kind() is .Dot {
+            let _ = p.advance()
+            let (seg, ssp) = p.expect_name("with target field")?
+            target.push(RefKey.Dot { name: move seg, span: ssp })
+        } else if (p.peek_kind() is .LBracket) && !p.peek_nl() {
+            let bsp: Span = p.advance()
+            let idx_expr: Expr = parse_expr(mut p, true)?
+            let esp: Span = p.expect_rbracket()?
+            target.push(RefKey.Index { expr: Box.new(move idx_expr), span: Span.merge(bsp, esp) })
+        } else {
+            break
+        }
+    }
+    if !(p.peek_kind() is .KwAs) {
+        fail RegoError.parse("expected 'as' in with modifier", p.peek_span())
+    }
+    let _ = p.advance()
+    let val: Expr = parse_expr(mut p, true)?
+    let end_sp: Span = val.span()
+    WithMod { target: move target, value: move val, span: Span.merge(start, end_sp) }
+}
+
+priv fn parse_with_mods(mut p: Parser) -> Vec<WithMod> fails { RegoError } {
+    let mods: Vec<WithMod> = Vec.new()
+    while (p.peek_kind() is .KwWith) && !p.peek_nl() {
+        mods.push(parse_with_mod(mut p)?)
+    }
+    mods
+}
+
+/// Parses a full expression including `not`, `:=`, `=`, and `in`.
+priv fn parse_expr(mut p: Parser, allow_pipe: bool) -> Expr fails { RegoError } {
+    p.enter()?
+    let res: Expr = parse_expr_inner(mut p, allow_pipe)?
+    p.leave()
+    res
+}
+
+priv fn parse_expr_inner(mut p: Parser, allow_pipe: bool) -> Expr fails { RegoError } {
+    // Prefix `not`
+    if p.peek_kind() is .KwNot {
+        let start: Span = p.advance()
+        let inner: Expr = parse_expr(mut p, allow_pipe)?
+        let sp: Span = Span.merge(start, inner.span())
+        return Expr.Not { inner: Box.new(move inner), span: sp }
+    }
+
+    let lhs: Expr = parse_in_expr(mut p, allow_pipe)?
+
+    // Assignment `:=` or Unification `=`
+    if (p.peek_kind() is .ColonEq) && !p.peek_nl() {
+        let _ = p.advance()
+        let rhs: Expr = parse_in_expr(mut p, allow_pipe)?
+        let sp: Span = Span.merge(lhs.span(), rhs.span())
+        return Expr.Assign { left: Box.new(move lhs), right: Box.new(move rhs), span: sp }
+    }
+    if (p.peek_kind() is .Eq) && !p.peek_nl() {
+        let _ = p.advance()
+        let rhs: Expr = parse_in_expr(mut p, allow_pipe)?
+        let sp: Span = Span.merge(lhs.span(), rhs.span())
+        return Expr.Unify { left: Box.new(move lhs), right: Box.new(move rhs), span: sp }
+    }
+    lhs
+}
+
+/// Checks if `in` at current position is used as the infix membership operator.
+priv fn is_infix_in(p: Parser) -> bool {
+    if p.peek_nl() { return false }
+    if !p.is_ident_named("in") { return false }
+    // If followed by `:=`, `=`, `)`, `]`, `}`, `;`, `,`, `.`, then it wasn't an infix `in`
+    let next: view TokenKind = p.peek_kind_at(1u64)
+    !(next is .ColonEq | .Eq | .RParen | .RBracket | .RBrace | .Semi | .Comma | .Dot | .Eof)
+}
+
+/// Parses `val in coll`, `key, val in coll`, or falls through to comparison.
+priv fn parse_in_expr(mut p: Parser, allow_pipe: bool) -> Expr fails { RegoError } {
+    let first: Expr = parse_cmp_expr(mut p, allow_pipe)?
+
+    if is_infix_in(p) {
+        let _ = p.advance() // `in`
+        let coll: Expr = parse_cmp_expr(mut p, allow_pipe)?
+        let sp: Span = Span.merge(first.span(), coll.span())
+        return Expr.In {
+            key: .None,
+            val: Box.new(move first),
+            coll: Box.new(move coll),
+            span: sp,
+        }
+    }
+
+    // Speculative `key, val in coll` (only when `,` is on same line and not in an arg list unless followed by `in`)
+    if (p.peek_kind() is .Comma) && !p.peek_nl() {
+        let saved: u64 = p.pos
+        let _ = p.advance() // `,`
+        let second_res: Result<Expr, RegoError> = try { parse_cmp_expr(mut p, allow_pipe)? }
+        if second_res is .Ok(second) {
+            if is_infix_in(p) {
+                let _ = p.advance() // `in`
+                let coll: Expr = parse_cmp_expr(mut p, allow_pipe)?
+                let sp: Span = Span.merge(first.span(), coll.span())
+                return Expr.In {
+                    key: .Some(Box.new(move first)),
+                    val: Box.new(move second),
+                    coll: Box.new(move coll),
+                    span: sp,
+                }
+            }
+        }
+        p.pos = saved
+    }
+    first
+}
+
+priv fn parse_cmp_expr(mut p: Parser, allow_pipe: bool) -> Expr fails { RegoError } {
+    let lhs: Expr = parse_bitor_expr(mut p, allow_pipe)?
+    while !p.peek_nl() {
+        let op: Option<BinOp> = match p.peek_kind() {
+            .EqEq => .Some(BinOp.Eq),
+            .Neq => .Some(BinOp.Neq),
+            .Lt => .Some(BinOp.Lt),
+            .Le => .Some(BinOp.Le),
+            .Gt => .Some(BinOp.Gt),
+            .Ge => .Some(BinOp.Ge),
+            _ => .None,
+        }
+        if op is .Some(bop) {
+            let _ = p.advance()
+            let rhs: Expr = parse_bitor_expr(mut p, allow_pipe)?
+            let sp: Span = Span.merge(lhs.span(), rhs.span())
+            lhs = Expr.Binary { op: bop, left: Box.new(move lhs), right: Box.new(move rhs), span: sp }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_bitor_expr(mut p: Parser, allow_pipe: bool) -> Expr fails { RegoError } {
+    let lhs: Expr = parse_bitand_expr(mut p)?
+    if !allow_pipe {
+        return lhs
+    }
+    while (p.peek_kind() is .Pipe) && !p.peek_nl() {
+        let _ = p.advance()
+        let rhs: Expr = parse_bitand_expr(mut p)?
+        let sp: Span = Span.merge(lhs.span(), rhs.span())
+        lhs = Expr.Binary { op: BinOp.BitOr, left: Box.new(move lhs), right: Box.new(move rhs), span: sp }
+    }
+    lhs
+}
+
+priv fn parse_bitand_expr(mut p: Parser) -> Expr fails { RegoError } {
+    let lhs: Expr = parse_add_expr(mut p)?
+    while (p.peek_kind() is .Amp) && !p.peek_nl() {
+        let _ = p.advance()
+        let rhs: Expr = parse_add_expr(mut p)?
+        let sp: Span = Span.merge(lhs.span(), rhs.span())
+        lhs = Expr.Binary { op: BinOp.BitAnd, left: Box.new(move lhs), right: Box.new(move rhs), span: sp }
+    }
+    lhs
+}
+
+priv fn parse_add_expr(mut p: Parser) -> Expr fails { RegoError } {
+    let lhs: Expr = parse_mul_expr(mut p)?
+    while !p.peek_nl() {
+        let op: Option<BinOp> = match p.peek_kind() {
+            .Plus => .Some(BinOp.Add),
+            .Minus => .Some(BinOp.Sub),
+            _ => .None,
+        }
+        if op is .Some(bop) {
+            let _ = p.advance()
+            let rhs: Expr = parse_mul_expr(mut p)?
+            let sp: Span = Span.merge(lhs.span(), rhs.span())
+            lhs = Expr.Binary { op: bop, left: Box.new(move lhs), right: Box.new(move rhs), span: sp }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_mul_expr(mut p: Parser) -> Expr fails { RegoError } {
+    let lhs: Expr = parse_unary_expr(mut p)?
+    while !p.peek_nl() {
+        let op: Option<BinOp> = match p.peek_kind() {
+            .Star => .Some(BinOp.Mul),
+            .Slash => .Some(BinOp.Div),
+            .Percent => .Some(BinOp.Mod),
+            _ => .None,
+        }
+        if op is .Some(bop) {
+            let _ = p.advance()
+            let rhs: Expr = parse_unary_expr(mut p)?
+            let sp: Span = Span.merge(lhs.span(), rhs.span())
+            lhs = Expr.Binary { op: bop, left: Box.new(move lhs), right: Box.new(move rhs), span: sp }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn parse_unary_expr(mut p: Parser) -> Expr fails { RegoError } {
+    if p.peek_kind() is .Minus {
+        let start: Span = p.advance()
+        let inner: Expr = parse_unary_expr(mut p)?
+        let sp: Span = Span.merge(start, inner.span())
+        return Expr.UnaryMinus { inner: Box.new(move inner), span: sp }
+    }
+    parse_postfix_expr(mut p)?
+}
+
+/// Extracts a dotted call path (`foo`, `array.concat`, `data.pkg.fn`) from a base expression if eligible.
+priv fn extract_call_path(e: Expr) -> Option<Vec<str>> {
+    match e {
+        .Var { name, .. } => {
+            let path: Vec<str> = Vec.with_capacity(1u64)
+            path.push(name.clone())
+            .Some(move path)
+        },
+        .Ref { base, keys, .. } => {
+            let root: Option<str> = match base.view() {
+                .Var { name, .. } => .Some(name.clone()),
+                _ => .None,
+            }
+            if root is .Some(r) {
+                let path: Vec<str> = Vec.with_capacity(keys.len() + 1u64)
+                path.push(move r)
+                for k in keys {
+                    match k {
+                        .Dot { name, .. } => path.push(name.clone()),
+                        .Index { .. } => return .None,
+                    }
+                }
+                .Some(move path)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_call_args(mut p: Parser) -> (Vec<Expr>, Span) fails { RegoError } {
+    let _ = p.advance() // `(`
+    let args: Vec<Expr> = Vec.new()
+    if p.peek_kind() is .RParen {
+        let end_sp: Span = p.advance()
+        return (move args, end_sp)
+    }
+    loop {
+        args.push(parse_expr(mut p, true)?)
+        if p.peek_kind() is .Comma {
+            let _ = p.advance()
+            if p.peek_kind() is .RParen {
+                let end_sp: Span = p.advance()
+                break (move args, end_sp)
+            }
+        } else {
+            let end_sp: Span = p.expect_rparen()?
+            break (move args, end_sp)
+        }
+    }
+}
+
+priv fn parse_postfix_expr(mut p: Parser) -> Expr fails { RegoError } {
+    let base: Expr = parse_primary_expr(mut p)?
+    let keys: Vec<RefKey> = Vec.new()
+
+    while true {
+        if (p.peek_kind() is .Dot) && !p.peek_nl() {
+            let dot_sp: Span = p.advance()
+            let (name, nsp) = p.expect_name("field name after '.'")?
+            keys.push(RefKey.Dot { name: move name, span: Span.merge(dot_sp, nsp) })
+        } else if (p.peek_kind() is .LBracket) && !p.peek_nl() {
+            let bsp: Span = p.advance()
+            let idx: Expr = parse_expr(mut p, true)?
+            let esp: Span = p.expect_rbracket()?
+            keys.push(RefKey.Index { expr: Box.new(move idx), span: Span.merge(bsp, esp) })
+        } else if (p.peek_kind() is .LParen) && !p.peek_nl() {
+            let target_expr: Expr = if keys.is_empty() {
+                move base
+            } else {
+                let bsp: Span = base.span()
+                let ksp: Span = match keys[keys.len() - 1u64] {
+                    .Dot { span, .. } => span,
+                    .Index { span, .. } => span,
+                }
+                let built: Expr = Expr.Ref {
+                    base: Box.new(move base),
+                    keys: move keys,
+                    span: Span.merge(bsp, ksp),
+                }
+                keys = Vec.new()
+                move built
+            }
+            let call_path_opt: Option<Vec<str>> = extract_call_path(target_expr)
+            if call_path_opt is .Some(call_path) {
+                let start_sp: Span = target_expr.span()
+                let (args, end_sp) = parse_call_args(mut p)?
+                // Special case: `set()` with 0 args is the empty set literal!
+                if call_path.len() == 1u64 && call_path[0] == "set" && args.is_empty() {
+                    base = Expr.Set { items: Vec.new(), span: Span.merge(start_sp, end_sp) }
+                } else {
+                    base = Expr.Call {
+                        path: move call_path,
+                        args: move args,
+                        span: Span.merge(start_sp, end_sp),
+                    }
+                }
+            } else {
+                fail RegoError.parse("invalid function call target", target_expr.span())
+            }
+        } else {
+            break
+        }
+    }
+
+    if keys.is_empty() {
+        base
+    } else {
+        let bsp: Span = base.span()
+        let ksp: Span = match keys[keys.len() - 1u64] {
+            .Dot { span, .. } => span,
+            .Index { span, .. } => span,
+        }
+        Expr.Ref { base: Box.new(move base), keys: move keys, span: Span.merge(bsp, ksp) }
+    }
+}
+
+priv fn parse_primary_expr(mut p: Parser) -> Expr fails { RegoError } {
+    let sp: Span = p.peek_span()
+    match p.tokens[p.pos].kind {
+        .KwNull => {
+            let _ = p.advance()
+            Expr.Literal { value: Value.Null, span: sp }
+        },
+        .KwTrue => {
+            let _ = p.advance()
+            Expr.Literal { value: Value.Bool(true), span: sp }
+        },
+        .KwFalse => {
+            let _ = p.advance()
+            Expr.Literal { value: Value.Bool(false), span: sp }
+        },
+        .IntLit(i) => {
+            let _ = p.advance()
+            Expr.Literal { value: Value.Int(i), span: sp }
+        },
+        .FloatLit(f) => {
+            let _ = p.advance()
+            Expr.Literal { value: Value.Float(f), span: sp }
+        },
+        .StringLit(s) => {
+            let out: str = s.clone()
+            let _ = p.advance()
+            Expr.Literal { value: Value.String(move out), span: sp }
+        },
+        .Ident(s) => {
+            let name: str = s.clone()
+            let _ = p.advance()
+            if name == "_" {
+                Expr.Wildcard { span: sp }
+            } else {
+                Expr.Var { name: move name, span: sp }
+            }
+        },
+        .LParen => {
+            let _ = p.advance()
+            let inner: Expr = parse_expr(mut p, true)?
+            let _ = p.expect_rparen()?
+            inner
+        },
+        .LBracket => parse_bracket_expr(mut p)?,
+        .LBrace => parse_brace_expr(mut p)?,
+        _ => fail RegoError.parse("unexpected token in expression", sp),
+    }
+}
+
+/// Parses `[...]` (array literal or array comprehension `[term | body]`).
+priv fn parse_bracket_expr(mut p: Parser) -> Expr fails { RegoError } {
+    let start: Span = p.advance() // `[`
+    if p.peek_kind() is .RBracket {
+        let end_sp: Span = p.advance()
+        return Expr.Array { items: Vec.new(), span: Span.merge(start, end_sp) }
+    }
+    // Parse first element disallowing top-level `|` so comprehension bar is unambiguous
+    let first: Expr = parse_expr(mut p, false)?
+    if p.peek_kind() is .Pipe {
+        let _ = p.advance()
+        let body: Vec<Stmt> = parse_stmt_list_until(mut p, true)?
+        let end_sp: Span = p.expect_rbracket()?
+        return Expr.ArrayComp {
+            term: Box.new(move first),
+            body: move body,
+            span: Span.merge(start, end_sp),
+        }
+    }
+    let items: Vec<Expr> = Vec.new()
+    items.push(move first)
+    while p.peek_kind() is .Comma {
+        let _ = p.advance()
+        if p.peek_kind() is .RBracket {
+            break
+        }
+        items.push(parse_expr(mut p, true)?)
+    }
+    let end_sp: Span = p.expect_rbracket()?
+    Expr.Array { items: move items, span: Span.merge(start, end_sp) }
+}
+
+/// Parses `{...}`: empty object `{}`, object literal `{k: v, ...}`,
+/// set literal `{e1, e2}`, set comprehension `{term | body}`, or object comprehension `{k: v | body}`.
+priv fn parse_brace_expr(mut p: Parser) -> Expr fails { RegoError } {
+    let start: Span = p.advance() // `{`
+    if p.peek_kind() is .RBrace {
+        let end_sp: Span = p.advance()
+        return Expr.Object { entries: Vec.new(), span: Span.merge(start, end_sp) }
+    }
+    let first: Expr = parse_expr(mut p, false)?
+    if p.peek_kind() is .Pipe {
+        let _ = p.advance()
+        let body: Vec<Stmt> = parse_stmt_list_until(mut p, false)?
+        let end_sp: Span = p.expect_rbrace()?
+        return Expr.SetComp {
+            term: Box.new(move first),
+            body: move body,
+            span: Span.merge(start, end_sp),
+        }
+    }
+    if p.peek_kind() is .Colon {
+        let _ = p.advance()
+        let first_val: Expr = parse_expr(mut p, false)?
+        if p.peek_kind() is .Pipe {
+            let _ = p.advance()
+            let body: Vec<Stmt> = parse_stmt_list_until(mut p, false)?
+            let end_sp: Span = p.expect_rbrace()?
+            return Expr.ObjectComp {
+                key: Box.new(move first),
+                val: Box.new(move first_val),
+                body: move body,
+                span: Span.merge(start, end_sp),
+            }
+        }
+        let entries: Vec<(Expr, Expr)> = Vec.new()
+        entries.push((move first, move first_val))
+        while p.peek_kind() is .Comma {
+            let _ = p.advance()
+            if p.peek_kind() is .RBrace {
+                break
+            }
+            let k: Expr = parse_expr(mut p, true)?
+            if !(p.peek_kind() is .Colon) {
+                fail RegoError.parse("expected ':' in object literal", p.peek_span())
+            }
+            let _ = p.advance()
+            let v: Expr = parse_expr(mut p, true)?
+            entries.push((move k, move v))
+        }
+        let end_sp: Span = p.expect_rbrace()?
+        return Expr.Object { entries: move entries, span: Span.merge(start, end_sp) }
+    }
+    // Set literal `{e1, e2, ...}`
+    let items: Vec<Expr> = Vec.new()
+    items.push(move first)
+    while p.peek_kind() is .Comma {
+        let _ = p.advance()
+        if p.peek_kind() is .RBrace {
+            break
+        }
+        items.push(parse_expr(mut p, true)?)
+    }
+    let end_sp: Span = p.expect_rbrace()?
+    Expr.Set { items: move items, span: Span.merge(start, end_sp) }
+}
+
+// --- Statement & Body parsing ---
+
+priv fn parse_some_stmt(mut p: Parser) -> Stmt fails { RegoError } {
+    let start: Span = p.advance() // `some`
+    // Try `some x in coll` or `some k, v in coll` (val/key can be patterns like `[a, b]`!)
+    let saved: u64 = p.pos
+    let first_expr_res: Result<Expr, RegoError> = try { parse_cmp_expr(mut p, true)? }
+    if first_expr_res is .Ok(first_e) {
+        if is_infix_in(p) {
+            let _ = p.advance() // `in`
+            let coll: Expr = parse_cmp_expr(mut p, true)?
+            let with_mods: Vec<WithMod> = parse_with_mods(mut p)?
+            let sp: Span = Span.merge(start, coll.span())
+            return Stmt.SomeIn {
+                key: .None,
+                val: move first_e,
+                coll: move coll,
+                with_mods: move with_mods,
+                span: sp,
+            }
+        }
+        if (p.peek_kind() is .Comma) && !p.peek_nl() {
+            let after_comma: u64 = p.pos
+            let _ = p.advance()
+            let second_res: Result<Expr, RegoError> = try { parse_cmp_expr(mut p, true)? }
+            if second_res is .Ok(second_e) {
+                if is_infix_in(p) {
+                    let _ = p.advance() // `in`
+                    let coll: Expr = parse_cmp_expr(mut p, true)?
+                    let with_mods: Vec<WithMod> = parse_with_mods(mut p)?
+                    let sp: Span = Span.merge(start, coll.span())
+                    return Stmt.SomeIn {
+                        key: .Some(move first_e),
+                        val: move second_e,
+                        coll: move coll,
+                        with_mods: move with_mods,
+                        span: sp,
+                    }
+                }
+            }
+            let _ = after_comma
+        }
+    }
+    // Otherwise `some x, y, z` declaration
+    p.pos = saved
+    let vars: Vec<str> = Vec.new()
+    let (v0, sp0) = p.expect_ident("variable name after 'some'")?
+    vars.push(move v0)
+    let end_sp: Span = sp0
+    while (p.peek_kind() is .Comma) && !p.peek_nl() {
+        let _ = p.advance()
+        let (vn, spn) = p.expect_ident("variable name in 'some' declaration")?
+        vars.push(move vn)
+        end_sp = spn
+    }
+    Stmt.SomeDecl { vars: move vars, span: Span.merge(start, end_sp) }
+}
+
+priv fn is_every_stmt_start(p: Parser) -> bool {
+    if !p.is_ident_named("every") { return false }
+    // Look ahead: `every <ident> in` or `every <ident>, <ident> in`
+    let k1: view TokenKind = p.peek_kind_at(1u64)
+    if !(k1 is .Ident(_)) { return false }
+    if p.is_ident_at(2u64, "in") { return true }
+    let k2: view TokenKind = p.peek_kind_at(2u64)
+    let k3: view TokenKind = p.peek_kind_at(3u64)
+    (k2 is .Comma) && (k3 is .Ident(_)) && p.is_ident_at(4u64, "in")
+}
+
+priv fn parse_every_stmt(mut p: Parser) -> Stmt fails { RegoError } {
+    let start: Span = p.advance() // `every`
+    let (first_var, _) = p.expect_ident("variable after 'every'")?
+    let key: Option<str> = .None
+    let val: str = move first_var
+    if p.peek_kind() is .Comma {
+        let _ = p.advance()
+        let (second_var, _) = p.expect_ident("value variable in 'every'")?
+        key = .Some(move val)
+        val = move second_var
+    }
+    if !p.is_ident_named("in") {
+        fail RegoError.parse("expected 'in' in 'every' statement", p.peek_span())
+    }
+    let _ = p.advance() // `in`
+    let domain: Expr = parse_cmp_expr(mut p, true)?
+    let body: Vec<Stmt> = parse_block(mut p)?
+    let with_mods: Vec<WithMod> = parse_with_mods(mut p)?
+    let end_sp: Span = p.peek_span()
+    Stmt.Every {
+        key: move key,
+        val: move val,
+        domain: move domain,
+        body: move body,
+        with_mods: move with_mods,
+        span: Span.merge(start, end_sp),
+    }
+}
+
+priv fn parse_stmt(mut p: Parser) -> Stmt fails { RegoError } {
+    p.enter()?
+    let res: Stmt = if p.peek_kind() is .KwSome {
+        parse_some_stmt(mut p)?
+    } else if is_every_stmt_start(p) {
+        parse_every_stmt(mut p)?
+    } else {
+        let expr: Expr = parse_expr(mut p, true)?
+        let with_mods: Vec<WithMod> = parse_with_mods(mut p)?
+        let sp: Span = expr.span()
+        Stmt.Expr { expr: move expr, with_mods: move with_mods, span: sp }
+    }
+    p.leave()
+    res
+}
+
+/// Parses statements until `]` (if `stop_bracket`) or `}` (if `!stop_bracket`).
+priv fn parse_stmt_list_until(mut p: Parser, stop_bracket: bool) -> Vec<Stmt> fails { RegoError } {
+    let stmts: Vec<Stmt> = Vec.new()
+    p.skip_semis()
+    while !p.is_eof() {
+        if stop_bracket && (p.peek_kind() is .RBracket) { break }
+        if !stop_bracket && (p.peek_kind() is .RBrace) { break }
+        stmts.push(parse_stmt(mut p)?)
+        if p.peek_kind() is .Semi {
+            p.skip_semis()
+            continue
+        }
+        if stop_bracket && (p.peek_kind() is .RBracket) { break }
+        if !stop_bracket && (p.peek_kind() is .RBrace) { break }
+        if p.peek_nl() {
+            continue
+        }
+        fail RegoError.parse("expected newline, ';', or closing delimiter between statements", p.peek_span())
+    }
+    stmts
+}
+
+priv fn parse_block(mut p: Parser) -> Vec<Stmt> fails { RegoError } {
+    let _ = p.expect_lbrace()?
+    let stmts: Vec<Stmt> = parse_stmt_list_until(mut p, false)?
+    let _ = p.expect_rbrace()?
+    stmts
+}
+
+/// Parses either `if { body }`, `if single_stmt`, or `{ body }`, or returns `.None` if no body follows.
+priv fn parse_optional_rule_body(mut p: Parser) -> Option<Vec<Stmt>> fails { RegoError } {
+    if p.is_ident_named("if") && !p.peek_nl() {
+        let _ = p.advance()
+        if p.peek_kind() is .LBrace {
+            return .Some(parse_block(mut p)?)
+        }
+        let s: Stmt = parse_stmt(mut p)?
+        let body: Vec<Stmt> = Vec.with_capacity(1u64)
+        body.push(move s)
+        return .Some(move body)
+    }
+    if p.peek_kind() is .LBrace {
+        return .Some(parse_block(mut p)?)
+    }
+    .None
+}
+
+priv fn parse_else_chain(mut p: Parser) -> Option<Box<ElseBranch>> fails { RegoError } {
+    if !(p.peek_kind() is .KwElse) {
+        return .None
+    }
+    let start: Span = p.advance() // `else`
+    let val: Option<Expr> = .None
+    let head_with: Vec<WithMod> = Vec.new()
+    if (p.peek_kind() is .ColonEq | .Eq) && !p.peek_nl() {
+        let _ = p.advance()
+        val = .Some(parse_expr(mut p, true)?)
+        head_with = parse_with_mods(mut p)?
+    }
+    let body: Vec<Stmt> = match parse_optional_rule_body(mut p)? {
+        .Some(b) => move b,
+        .None => {
+            if val is .None {
+                fail RegoError.parse("expected rule value or body after 'else'", p.peek_span())
+            }
+            Vec.new()
+        },
+    }
+    if !head_with.is_empty() {
+        let old_val: Option<Expr> = std.mem.replace(mut val, .None)
+        match old_val {
+            .Some(ve) => {
+                let vsp: Span = ve.span()
+                body.push(Stmt.Expr {
+                    expr: Expr.Assign {
+                        left: Box.new(Expr.Var { name: "__rego_with_val", span: vsp }),
+                        right: Box.new(move ve),
+                        span: vsp,
+                    },
+                    with_mods: move head_with,
+                    span: vsp,
+                })
+                val = .Some(Expr.Var { name: "__rego_with_val", span: vsp })
+            },
+            .None => {},
+        }
+    }
+    let next: Option<Box<ElseBranch>> = parse_else_chain(mut p)?
+    let end_sp: Span = p.peek_span()
+    .Some(Box.new(ElseBranch {
+        value: move val,
+        body: move body,
+        next: move next,
+        span: Span.merge(start, end_sp),
+    }))
+}
+
+// --- Rule parsing ---
+
+priv fn parse_rule(mut p: Parser) -> Rule fails { RegoError } {
+    let start: Span = p.peek_span()
+
+    // 1. `default <path> := <expr>` or `default <path> = <expr>`
+    if p.peek_kind() is .KwDefault {
+        let _ = p.advance()
+        let path: Vec<str> = parse_ref_path_strings(mut p, "default rule name")?
+        if !(p.peek_kind() is .ColonEq | .Eq) {
+            fail RegoError.parse("expected ':=' or '=' in default rule", p.peek_span())
+        }
+        let _ = p.advance()
+        let val: Expr = parse_expr(mut p, true)?
+        let sp: Span = Span.merge(start, val.span())
+        return Rule.Default { path: move path, value: move val, span: sp }
+    }
+
+    // Rule head starts with identifier
+    let (name, name_sp) = p.expect_ident("rule name")?
+
+    // 2. User-defined function: `f(p1, p2) [:= val] [if] { body } [else ...]`
+    if (p.peek_kind() is .LParen) && !p.peek_nl() {
+        let (params, _) = parse_call_args(mut p)?
+        let val: Option<Expr> = .None
+        if (p.peek_kind() is .ColonEq | .Eq) && !p.peek_nl() {
+            let _ = p.advance()
+            val = .Some(parse_expr(mut p, true)?)
+        }
+        let body: Vec<Stmt> = match parse_optional_rule_body(mut p)? {
+            .Some(b) => move b,
+            .None => {
+                if val is .None {
+                    fail RegoError.parse("expected function body or value for '$name'", p.peek_span())
+                }
+                Vec.new()
+            },
+        }
+        let else_b: Option<Box<ElseBranch>> = parse_else_chain(mut p)?
+        let end_sp: Span = p.peek_span()
+        return Rule.Function {
+            name: move name,
+            params: move params,
+            value: move val,
+            body: move body,
+            else_branch: move else_b,
+            span: Span.merge(name_sp, end_sp),
+        }
+    }
+
+    // Optional ref head path: `a.b.c` or `a[k]` or `a.b[k]`
+    let ref_tail: Vec<RefKey> = Vec.new()
+    while true {
+        if (p.peek_kind() is .Dot) && !p.peek_nl() {
+            let dot_sp: Span = p.advance()
+            let (seg, ssp) = p.expect_name("rule ref field")?
+            ref_tail.push(RefKey.Dot { name: move seg, span: Span.merge(dot_sp, ssp) })
+        } else if (p.peek_kind() is .LBracket) && !p.peek_nl() {
+            let bsp: Span = p.advance()
+            let idx: Expr = parse_expr(mut p, true)?
+            let esp: Span = p.expect_rbracket()?
+            ref_tail.push(RefKey.Index { expr: Box.new(move idx), span: Span.merge(bsp, esp) })
+        } else {
+            break
+        }
+    }
+
+    // 3. Rego v1 partial set rule: `<ref> contains <key> [if] [{ body }]`
+    if p.is_ident_named("contains") && !p.peek_nl() {
+        let _ = p.advance() // `contains`
+        let key: Expr = parse_expr(mut p, true)?
+        let body: Vec<Stmt> = match parse_optional_rule_body(mut p)? {
+            .Some(b) => move b,
+            .None => Vec.new(),
+        }
+        let end_sp: Span = p.peek_span()
+        return Rule.PartialSet {
+            name: move name,
+            ref_tail: move ref_tail,
+            key: move key,
+            body: move body,
+            span: Span.merge(name_sp, end_sp),
+        }
+    }
+
+    // 4. Value assignment `:=` or `=`
+    if (p.peek_kind() is .ColonEq | .Eq) && !p.peek_nl() {
+        let _ = p.advance()
+        let val: Expr = parse_expr(mut p, true)?
+        let head_with: Vec<WithMod> = parse_with_mods(mut p)?
+        let body_opt: Option<Vec<Stmt>> = parse_optional_rule_body(mut p)?
+        let body: Vec<Stmt> = match body_opt {
+            .Some(b) => move b,
+            .None => Vec.new(),
+        }
+        if !head_with.is_empty() {
+            let vsp: Span = val.span()
+            body.push(Stmt.Expr {
+                expr: Expr.Assign {
+                    left: Box.new(Expr.Var { name: "__rego_with_val", span: vsp }),
+                    right: Box.new(move val),
+                    span: vsp,
+                },
+                with_mods: move head_with,
+                span: vsp,
+            })
+            val = Expr.Var { name: "__rego_with_val", span: vsp }
+        }
+        // Check if last ref_tail segment was `[key]` -> partial object rule!
+        if !ref_tail.is_empty() {
+            let last_is_index: bool = ref_tail[ref_tail.len() - 1u64] is .Index { .. }
+            if last_is_index {
+                let popped: RefKey = ref_tail.pop() ?? RefKey.Dot { name: "", span: name_sp }
+                match popped {
+                    .Index { expr, .. } => {
+                        let key_expr: Expr = expr.take()
+                        let end_sp: Span = p.peek_span()
+                        return Rule.PartialObject {
+                            name: move name,
+                            ref_tail: move ref_tail,
+                            key: move key_expr,
+                            value: move val,
+                            body: move body,
+                            span: Span.merge(name_sp, end_sp),
+                        }
+                    },
+                    .Dot { .. } => {},
+                }
+            }
+        }
+        let else_b: Option<Box<ElseBranch>> = parse_else_chain(mut p)?
+        let end_sp: Span = p.peek_span()
+        return Rule.Complete {
+            name: move name,
+            ref_tail: move ref_tail,
+            value: .Some(move val),
+            body: move body,
+            else_branch: move else_b,
+            span: Span.merge(name_sp, end_sp),
+        }
+    }
+
+    // 5. No `:=`/`=`: either v0 partial set `roles[r] { body }` / `roles[r] if ...` or complete bool rule `allow { body }` / `allow if ...`
+    let body_opt: Option<Vec<Stmt>> = parse_optional_rule_body(mut p)?
+    if !ref_tail.is_empty() {
+        let last_is_index: bool = ref_tail[ref_tail.len() - 1u64] is .Index { .. }
+        if last_is_index {
+            let popped: RefKey = ref_tail.pop() ?? RefKey.Dot { name: "", span: name_sp }
+            match popped {
+                .Index { expr, .. } => {
+                    let key_expr: Expr = expr.take()
+                    let body: Vec<Stmt> = match body_opt {
+                        .Some(b) => move b,
+                        .None => Vec.new(),
+                    }
+                    let end_sp: Span = p.peek_span()
+                    return Rule.PartialSet {
+                        name: move name,
+                        ref_tail: move ref_tail,
+                        key: move key_expr,
+                        body: move body,
+                        span: Span.merge(name_sp, end_sp),
+                    }
+                },
+                .Dot { .. } => {},
+            }
+        }
+    }
+
+    if body_opt is .Some(body) {
+        let else_b: Option<Box<ElseBranch>> = parse_else_chain(mut p)?
+        let end_sp: Span = p.peek_span()
+        return Rule.Complete {
+            name: move name,
+            ref_tail: move ref_tail,
+            value: .None,
+            body: move body,
+            else_branch: move else_b,
+            span: Span.merge(name_sp, end_sp),
+        }
+    }
+
+    fail RegoError.parse("expected rule value (':=' / '=') or body ('{' / 'if') for '$name'", p.peek_span())
+}
+
+// --- Public parse entry points ---
+
+/// Parses a complete Rego policy module (`package ...`, `import ...`, rules).
+pub fn parse_module(source_name: str, src: str) -> Module fails { RegoError } {
+    let tokens: Vec<Token> = tokenize(src)?
+    let p: Parser = Parser.new(move tokens)
+    p.skip_semis()
+    if !(p.peek_kind() is .KwPackage) {
+        fail RegoError.parse("expected 'package' declaration at start of Rego module", p.peek_span())
+    }
+    let _ = p.advance() // `package`
+    let pkg_path: Vec<str> = parse_ref_path_strings(mut p, "package name")?
+    p.skip_semis()
+
+    let imports: Vec<Import> = Vec.new()
+    while p.peek_kind() is .KwImport {
+        imports.push(parse_import(mut p)?)
+        p.skip_semis()
+    }
+
+    let rules: Vec<Rule> = Vec.new()
+    while !p.is_eof() {
+        rules.push(parse_rule(mut p)?)
+        p.skip_semis()
+    }
+
+    Module {
+        source_name: source_name.clone(),
+        package_path: move pkg_path,
+        imports: move imports,
+        rules: move rules,
+        is_v1: p.is_v1,
+    }
+}
+
+/// Parses a standalone Rego query string (one or more newline- or `;`-separated statements).
+pub fn parse_query(src: str) -> Query fails { RegoError } {
+    let tokens: Vec<Token> = tokenize(src)?
+    let p: Parser = Parser.new(move tokens)
+    p.skip_semis()
+    let stmts: Vec<Stmt> = Vec.new()
+    while !p.is_eof() {
+        stmts.push(parse_stmt(mut p)?)
+        if p.peek_kind() is .Semi {
+            p.skip_semis()
+            continue
+        }
+        if p.is_eof() {
+            break
+        }
+        if p.peek_nl() {
+            continue
+        }
+        fail RegoError.parse("unexpected token in query", p.peek_span())
+    }
+    Query { stmts: move stmts }
+}

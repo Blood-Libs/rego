@@ -1,0 +1,425 @@
+/// Byte-slice (`[u8]`) Rego v0 / v1 lexer with line/column spans and newline tracking.
+namespace rego
+
+/// Lexical token kinds for OPA Rego.
+@derive(Eq, Show)
+pub enum TokenKind {
+    // Literals
+    Ident(str),
+    IntLit(i64),
+    FloatLit(f64),
+    StringLit(str),
+
+    // Fixed keywords
+    KwPackage,
+    KwImport,
+    KwAs,
+    KwDefault,
+    KwElse,
+    KwNot,
+    KwSome,
+    KwWith,
+    KwTrue,
+    KwFalse,
+    KwNull,
+
+    // Delimiters
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Dot,
+    Semi,
+    Colon,
+
+    // Operators
+    ColonEq,
+    Eq,
+    EqEq,
+    Neq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Amp,
+    Pipe,
+
+    Eof,
+}
+
+/// A single lexed token with source span and whether a newline preceded it.
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+    pub newline_before: bool,
+}
+
+@derive(Copy)
+priv struct Lexer {
+    priv pos: u64,
+    priv line: u64,
+    priv col: u64,
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn lex_hex4(bs: [u8], mut l: Lexer) -> u32 fails { RegoError } {
+    if l.pos + 4u64 > bs.len {
+        fail RegoError.lex("truncated \\uXXXX escape in string", Span.new(l.pos, 1u64, l.line, l.col))
+    }
+    let val: u32 = 0u32
+    for _ in 0u64..4u64 {
+        let nib: u8 = std.enc.HEX_VALUES[bs[l.pos].to_u64()]
+        if nib >= 16u8 {
+            fail RegoError.lex("invalid hex digit in \\u escape", Span.new(l.pos, 1u64, l.line, l.col))
+        }
+        val = (val << 4u32) | nib.to_u32()
+        l.pos += 1u64
+        l.col += 1u64
+    }
+    val
+}
+
+priv fn lex_push_scalar_utf8(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn lex_quoted_string(bs: [u8], mut l: Lexer) -> (str, Span) fails { RegoError } {
+    let start_pos: u64 = l.pos
+    let start_line: u64 = l.line
+    let start_col: u64 = l.col
+    l.pos += 1u64
+    l.col += 1u64
+    let n: u64 = bs.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    while l.pos < n {
+        let b: u8 = bs[l.pos]
+        if b == '"' {
+            l.pos += 1u64
+            l.col += 1u64
+            let text: str = out.to_str() catch {
+                std.Malformed {} => fail RegoError.lex("invalid UTF-8 in string literal", Span.new(start_pos, l.pos - start_pos, start_line, start_col)),
+            }
+            return (move text, Span.new(start_pos, l.pos - start_pos, start_line, start_col))
+        }
+        if b == '\n' || b == '\r' {
+            fail RegoError.lex("unterminated string literal", Span.new(start_pos, l.pos - start_pos, start_line, start_col))
+        }
+        if b == '\\' {
+            l.pos += 1u64
+            l.col += 1u64
+            if l.pos >= n {
+                fail RegoError.lex("unterminated escape sequence", Span.new(start_pos, l.pos - start_pos, start_line, start_col))
+            }
+            let esc: u8 = bs[l.pos]
+            l.pos += 1u64
+            l.col += 1u64
+            if esc == '"' { out.push_byte('"') }
+            else if esc == '\\' { out.push_byte('\\') }
+            else if esc == '/' { out.push_byte('/') }
+            else if esc == 'b' { out.push_byte(8u8) }
+            else if esc == 'f' { out.push_byte(12u8) }
+            else if esc == 'n' { out.push_byte('\n') }
+            else if esc == 'r' { out.push_byte('\r') }
+            else if esc == 't' { out.push_byte('\t') }
+            else if esc == 'u' {
+                let hi: u32 = lex_hex4(bs, mut l)?
+                if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                    if l.pos + 2u64 > n || bs[l.pos] != '\\' || bs[l.pos + 1u64] != 'u' {
+                        fail RegoError.lex("unpaired high surrogate in string literal", Span.new(start_pos, l.pos - start_pos, start_line, start_col))
+                    }
+                    l.pos += 2u64
+                    l.col += 2u64
+                    let lo: u32 = lex_hex4(bs, mut l)?
+                    if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                        fail RegoError.lex("invalid low surrogate in string literal", Span.new(start_pos, l.pos - start_pos, start_line, start_col))
+                    }
+                    let cp: u32 = 0x10000u32 + (((hi - 0xD800u32) << 10u32) | (lo - 0xDC00u32))
+                    lex_push_scalar_utf8(mut out, cp)
+                } else if hi >= 0xDC00u32 && hi <= 0xDFFFu32 {
+                    fail RegoError.lex("unpaired low surrogate in string literal", Span.new(start_pos, l.pos - start_pos, start_line, start_col))
+                } else {
+                    lex_push_scalar_utf8(mut out, hi)
+                }
+            } else {
+                fail RegoError.lex("invalid escape sequence '\\${esc.to_u64()}'", Span.new(l.pos - 2u64, 2u64, l.line, l.col))
+            }
+        } else {
+            out.push_byte(b)
+            l.pos += 1u64
+            l.col += 1u64
+        }
+    }
+    fail RegoError.lex("unterminated string literal", Span.new(start_pos, l.pos - start_pos, start_line, start_col))
+}
+
+priv fn lex_raw_string(bs: [u8], mut l: Lexer) -> (str, Span) fails { RegoError } {
+    let start_pos: u64 = l.pos
+    let start_line: u64 = l.line
+    let start_col: u64 = l.col
+    l.pos += 1u64
+    l.col += 1u64
+    let body_start: u64 = l.pos
+    let n: u64 = bs.len
+    while l.pos < n {
+        let b: u8 = bs[l.pos]
+        if b == '`' {
+            let slice: [u8] = bs[body_start..l.pos]
+            l.pos += 1u64
+            l.col += 1u64
+            let text: str = std.text.from_utf8_slice(slice) catch {
+                std.Malformed {} => fail RegoError.lex("invalid UTF-8 in raw string literal", Span.new(start_pos, l.pos - start_pos, start_line, start_col)),
+            }
+            return (move text, Span.new(start_pos, l.pos - start_pos, start_line, start_col))
+        }
+        if b == '\n' {
+            l.line += 1u64
+            l.col = 1u64
+        } else {
+            l.col += 1u64
+        }
+        l.pos += 1u64
+    }
+    fail RegoError.lex("unterminated raw string literal", Span.new(start_pos, l.pos - start_pos, start_line, start_col))
+}
+
+priv fn lex_number(bs: [u8], mut l: Lexer) -> (TokenKind, Span) fails { RegoError } {
+    let start_pos: u64 = l.pos
+    let start_line: u64 = l.line
+    let start_col: u64 = l.col
+    let n: u64 = bs.len
+    let is_float: bool = false
+
+    while l.pos < n && bs[l.pos] >= '0' && bs[l.pos] <= '9' {
+        l.pos += 1u64
+        l.col += 1u64
+    }
+    if l.pos + 1u64 < n && bs[l.pos] == '.' && bs[l.pos + 1u64] >= '0' && bs[l.pos + 1u64] <= '9' {
+        is_float = true
+        l.pos += 1u64
+        l.col += 1u64
+        while l.pos < n && bs[l.pos] >= '0' && bs[l.pos] <= '9' {
+            l.pos += 1u64
+            l.col += 1u64
+        }
+    }
+    if l.pos < n && (bs[l.pos] == 'e' || bs[l.pos] == 'E') {
+        is_float = true
+        l.pos += 1u64
+        l.col += 1u64
+        if l.pos < n && (bs[l.pos] == '+' || bs[l.pos] == '-') {
+            l.pos += 1u64
+            l.col += 1u64
+        }
+        if l.pos >= n || bs[l.pos] < '0' || bs[l.pos] > '9' {
+            fail RegoError.lex("expected exponent digits in number literal", Span.new(start_pos, l.pos - start_pos, start_line, start_col))
+        }
+        while l.pos < n && bs[l.pos] >= '0' && bs[l.pos] <= '9' {
+            l.pos += 1u64
+            l.col += 1u64
+        }
+    }
+
+    let sp: Span = Span.new(start_pos, l.pos - start_pos, start_line, start_col)
+    let raw: str = std.text.from_utf8_slice(bs[start_pos..l.pos]) catch {
+        std.Malformed {} => fail RegoError.lex("invalid UTF-8 in number literal", sp),
+    }
+    if !is_float {
+        let parsed_i: Option<i64> = try {
+            .Some(std.num.parse_i64(raw)?)
+        } catch {
+            std.Malformed {} => .None,
+            std.Overflow {} => .None,
+        }
+        if parsed_i is .Some(i) {
+            return (TokenKind.IntLit(i), sp)
+        }
+    }
+    let f: f64 = try {
+        std.num.parse_f64(raw)?
+    } catch {
+        std.Malformed {} => fail RegoError.lex("invalid number literal '$raw'", sp),
+    }
+    if !f.is_finite() {
+        fail RegoError.lex("number literal overflows finite float: '$raw'", sp)
+    }
+    (TokenKind.FloatLit(f), sp)
+}
+
+priv fn classify_ident(name: str) -> TokenKind {
+    if name == "package" { TokenKind.KwPackage }
+    else if name == "import" { TokenKind.KwImport }
+    else if name == "as" { TokenKind.KwAs }
+    else if name == "default" { TokenKind.KwDefault }
+    else if name == "else" { TokenKind.KwElse }
+    else if name == "not" { TokenKind.KwNot }
+    else if name == "some" { TokenKind.KwSome }
+    else if name == "with" { TokenKind.KwWith }
+    else if name == "true" { TokenKind.KwTrue }
+    else if name == "false" { TokenKind.KwFalse }
+    else if name == "null" { TokenKind.KwNull }
+    else { TokenKind.Ident(name.clone()) }
+}
+
+/// Tokenizes a Rego policy or query string into a `Vec<Token>` terminated by `TokenKind.Eof`.
+pub fn tokenize(src: str) -> Vec<Token> fails { RegoError } {
+    let bs: [u8] = src
+    let n: u64 = bs.len
+    let l: Lexer = Lexer { pos: 0u64, line: 1u64, col: 1u64 }
+    let tokens: Vec<Token> = Vec.with_capacity(n / 4u64 + 8u64)
+    let saw_nl: bool = false
+
+    while l.pos < n {
+        let b: u8 = bs[l.pos]
+        // Whitespace
+        if b == ' ' || b == '\t' || b == '\r' {
+            l.pos += 1u64
+            l.col += 1u64
+            continue
+        }
+        if b == '\n' {
+            l.pos += 1u64
+            l.line += 1u64
+            l.col = 1u64
+            saw_nl = true
+            continue
+        }
+        // Line comment `# ...`
+        if b == '#' {
+            while l.pos < n && bs[l.pos] != '\n' {
+                l.pos += 1u64
+                l.col += 1u64
+            }
+            continue
+        }
+
+        let nl: bool = saw_nl
+        saw_nl = false
+        let start_pos: u64 = l.pos
+        let start_line: u64 = l.line
+        let start_col: u64 = l.col
+
+        if b == '"' {
+            let (s, sp) = lex_quoted_string(bs, mut l)?
+            tokens.push(Token { kind: TokenKind.StringLit(move s), span: sp, newline_before: nl })
+            continue
+        }
+        if b == '`' {
+            let (s, sp) = lex_raw_string(bs, mut l)?
+            tokens.push(Token { kind: TokenKind.StringLit(move s), span: sp, newline_before: nl })
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let (kind, sp) = lex_number(bs, mut l)?
+            tokens.push(Token { kind: move kind, span: sp, newline_before: nl })
+            continue
+        }
+        if is_ident_start(b) {
+            while l.pos < n && is_ident_cont(bs[l.pos]) {
+                l.pos += 1u64
+                l.col += 1u64
+            }
+            let sp: Span = Span.new(start_pos, l.pos - start_pos, start_line, start_col)
+            let name: str = std.text.from_utf8_slice(bs[start_pos..l.pos]) catch {
+                std.Malformed {} => fail RegoError.lex("invalid UTF-8 in identifier", sp),
+            }
+            let kind: TokenKind = classify_ident(name)
+            tokens.push(Token { kind: move kind, span: sp, newline_before: nl })
+            continue
+        }
+
+        // Two-character operators
+        if l.pos + 1u64 < n {
+            let b2: u8 = bs[l.pos + 1u64]
+            if b == ':' && b2 == '=' {
+                l.pos += 2u64; l.col += 2u64
+                tokens.push(Token { kind: TokenKind.ColonEq, span: Span.new(start_pos, 2u64, start_line, start_col), newline_before: nl })
+                continue
+            }
+            if b == '=' && b2 == '=' {
+                l.pos += 2u64; l.col += 2u64
+                tokens.push(Token { kind: TokenKind.EqEq, span: Span.new(start_pos, 2u64, start_line, start_col), newline_before: nl })
+                continue
+            }
+            if b == '!' && b2 == '=' {
+                l.pos += 2u64; l.col += 2u64
+                tokens.push(Token { kind: TokenKind.Neq, span: Span.new(start_pos, 2u64, start_line, start_col), newline_before: nl })
+                continue
+            }
+            if b == '<' && b2 == '=' {
+                l.pos += 2u64; l.col += 2u64
+                tokens.push(Token { kind: TokenKind.Le, span: Span.new(start_pos, 2u64, start_line, start_col), newline_before: nl })
+                continue
+            }
+            if b == '>' && b2 == '=' {
+                l.pos += 2u64; l.col += 2u64
+                tokens.push(Token { kind: TokenKind.Ge, span: Span.new(start_pos, 2u64, start_line, start_col), newline_before: nl })
+                continue
+            }
+        }
+
+        // Single-character punctuation & operators
+        l.pos += 1u64
+        l.col += 1u64
+        let sp1: Span = Span.new(start_pos, 1u64, start_line, start_col)
+        let kind: TokenKind = if b == '(' { TokenKind.LParen }
+        else if b == ')' { TokenKind.RParen }
+        else if b == '[' { TokenKind.LBracket }
+        else if b == ']' { TokenKind.RBracket }
+        else if b == '{' { TokenKind.LBrace }
+        else if b == '}' { TokenKind.RBrace }
+        else if b == ',' { TokenKind.Comma }
+        else if b == '.' { TokenKind.Dot }
+        else if b == ';' { TokenKind.Semi }
+        else if b == ':' { TokenKind.Colon }
+        else if b == '=' { TokenKind.Eq }
+        else if b == '<' { TokenKind.Lt }
+        else if b == '>' { TokenKind.Gt }
+        else if b == '+' { TokenKind.Plus }
+        else if b == '-' { TokenKind.Minus }
+        else if b == '*' { TokenKind.Star }
+        else if b == '/' { TokenKind.Slash }
+        else if b == '%' { TokenKind.Percent }
+        else if b == '&' { TokenKind.Amp }
+        else if b == '|' { TokenKind.Pipe }
+        else {
+            fail RegoError.lex("unexpected character (byte ${b.to_u64()})", sp1)
+        }
+        tokens.push(Token { kind: move kind, span: sp1, newline_before: nl })
+    }
+
+    tokens.push(Token {
+        kind: TokenKind.Eof,
+        span: Span.new(l.pos, 0u64, l.line, l.col),
+        newline_before: saw_nl,
+    })
+    tokens
+}

@@ -1,0 +1,81 @@
+/// Source locations and structured error diagnostics for the Rego engine.
+namespace rego
+
+/// Maximum nesting depth for parser, JSON decoding, and rule/expression evaluation.
+pub const MAX_DEPTH: u64 = 128u64
+
+/// Byte offset and 1-based line/column location in a Rego source document.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub offset: u64,
+    pub len: u64,
+    pub line: u64,
+    pub col: u64,
+}
+
+pub fn Span.new(offset: u64, len: u64, line: u64, col: u64) -> Span {
+    Span { offset, len, line, col }
+}
+
+pub fn Span.zero() -> Span {
+    Span { offset: 0u64, len: 0u64, line: 1u64, col: 1u64 }
+}
+
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    if b.offset >= a.offset {
+        let end_a: u64 = a.offset + a.len
+        let end_b: u64 = b.offset + b.len
+        let end: u64 = if end_b > end_a { end_b } else { end_a }
+        Span { offset: a.offset, len: end - a.offset, line: a.line, col: a.col }
+    } else {
+        let end_a: u64 = a.offset + a.len
+        let end_b: u64 = b.offset + b.len
+        let end: u64 = if end_a > end_b { end_a } else { end_b }
+        Span { offset: b.offset, len: end - b.offset, line: b.line, col: b.col }
+    }
+}
+
+/// Structured errors returned by the Rego lexer, parser, JSON codec, and evaluator.
+@derive(Eq, Show)
+pub enum RegoError {
+    LexError { message: str, span: Span },
+    ParseError { message: str, span: Span },
+    EvalError { message: str },
+    ConflictError { rule: str },
+    RecursionError { rule: str },
+    DepthLimitExceeded { limit: u64 },
+    JsonError { message: str },
+    InvalidPolicy { message: str },
+}
+
+pub fn RegoError.lex(message: str, span: Span) -> RegoError {
+    RegoError.LexError { message: message.clone(), span }
+}
+
+pub fn RegoError.parse(message: str, span: Span) -> RegoError {
+    RegoError.ParseError { message: message.clone(), span }
+}
+
+pub fn RegoError.eval(message: str) -> RegoError {
+    RegoError.EvalError { message: message.clone() }
+}
+
+pub fn RegoError.conflict(rule: str) -> RegoError {
+    RegoError.ConflictError { rule: rule.clone() }
+}
+
+pub fn RegoError.recursion(rule: str) -> RegoError {
+    RegoError.RecursionError { rule: rule.clone() }
+}
+
+pub fn RegoError.depth_limit(limit: u64) -> RegoError {
+    RegoError.DepthLimitExceeded { limit }
+}
+
+pub fn RegoError.json(message: str) -> RegoError {
+    RegoError.JsonError { message: message.clone() }
+}
+
+pub fn RegoError.invalid_policy(message: str) -> RegoError {
+    RegoError.InvalidPolicy { message: message.clone() }
+}

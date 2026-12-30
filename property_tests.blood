@@ -1,0 +1,196 @@
+/// Deterministic `std.Tape` property tests for Value ordering, JSON round-trip,
+/// set algebra laws, CIDR invariants, and parser fuzz resilience.
+namespace rego
+
+priv fn draw_small_str(mut t: std.Tape) -> str {
+    let len: u64 = t.pick(8u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for _ in 0u64..len {
+        let ch: u8 = (97u64 + t.pick(8u64)).to_u8() // 'a'..'h'
+        out.push_byte(ch)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn draw_value(mut t: std.Tape, depth: u64) -> Value {
+    let kind: u64 = if depth >= 2u64 { t.pick(5u64) } else { t.pick(8u64) }
+    if kind == 0u64 {
+        Value.Null
+    } else if kind == 1u64 {
+        Value.Bool(t.pick(2u64) == 1u64)
+    } else if kind == 2u64 {
+        let raw: i64 = t.pick(201u64).to_i64() - 100i64
+        Value.Int(raw)
+    } else if kind == 3u64 {
+        // Half-integers and whole numbers to exercise Int/Float boundary equivalence
+        let raw: i64 = t.pick(41u64).to_i64() - 20i64
+        Value.Float(raw.to_f64() * 0.5)
+    } else if kind == 4u64 {
+        Value.String(draw_small_str(mut t))
+    } else if kind == 5u64 {
+        let len: u64 = t.pick(4u64)
+        let xs: Vec<Value> = Vec.with_capacity(len)
+        for _ in 0u64..len { xs.push(draw_value(mut t, depth + 1u64)) }
+        Value.Array(move xs)
+    } else if kind == 6u64 {
+        let len: u64 = t.pick(4u64)
+        let kvs: Vec<(Value, Value)> = Vec.with_capacity(len)
+        for _ in 0u64..len {
+            let k: Value = Value.String(draw_small_str(mut t))
+            let v: Value = draw_value(mut t, depth + 1u64)
+            kvs.push((move k, move v))
+        }
+        Value.make_object(move kvs)
+    } else {
+        let len: u64 = t.pick(4u64)
+        let xs: Vec<Value> = Vec.with_capacity(len)
+        for _ in 0u64..len { xs.push(draw_value(mut t, depth + 1u64)) }
+        Value.make_set(move xs)
+    }
+}
+
+priv fn draw_json_value(mut t: std.Tape, depth: u64) -> Value {
+    let kind: u64 = if depth >= 2u64 { t.pick(5u64) } else { t.pick(7u64) }
+    if kind == 0u64 {
+        Value.Null
+    } else if kind == 1u64 {
+        Value.Bool(t.pick(2u64) == 1u64)
+    } else if kind == 2u64 {
+        Value.Int(t.pick(201u64).to_i64() - 100i64)
+    } else if kind == 3u64 {
+        let raw: i64 = t.pick(41u64).to_i64() - 20i64
+        Value.Float(raw.to_f64() * 0.25)
+    } else if kind == 4u64 {
+        Value.String(draw_small_str(mut t))
+    } else if kind == 5u64 {
+        let len: u64 = t.pick(4u64)
+        let xs: Vec<Value> = Vec.with_capacity(len)
+        for _ in 0u64..len { xs.push(draw_json_value(mut t, depth + 1u64)) }
+        Value.Array(move xs)
+    } else {
+        let len: u64 = t.pick(4u64)
+        let kvs: Vec<(Value, Value)> = Vec.with_capacity(len)
+        for _ in 0u64..len {
+            let k: Value = Value.String(draw_small_str(mut t))
+            let v: Value = draw_json_value(mut t, depth + 1u64)
+            kvs.push((move k, move v))
+        }
+        Value.make_object(move kvs)
+    }
+}
+
+test "property value total ordering reflexivity antisymmetry transitivity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..25u64 {
+        let a: Value = draw_value(mut t, 0u64)
+        let b: Value = draw_value(mut t, 0u64)
+        let c: Value = draw_value(mut t, 0u64)
+
+        // Reflexivity
+        assert value_cmp(a, a) is .Equal
+        assert a == a
+
+        // Antisymmetry
+        let ab: Ordering = value_cmp(a, b)
+        let ba: Ordering = value_cmp(b, a)
+        match ab {
+            .Less => assert ba is .Greater,
+            .Equal => assert ba is .Equal,
+            .Greater => assert ba is .Less,
+        }
+
+        // Transitivity
+        let bc: Ordering = value_cmp(b, c)
+        let ac: Ordering = value_cmp(a, c)
+        if (ab is .Less) && (bc is .Less) {
+            assert ac is .Less
+        }
+        if (ab is .Equal) && (bc is .Equal) {
+            assert ac is .Equal
+        }
+        if (ab is .Greater) && (bc is .Greater) {
+            assert ac is .Greater
+        }
+    }
+}
+
+test "property json round-trip preserves value equality" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..25u64 {
+        let v: Value = draw_json_value(mut t, 0u64)
+        let j: str = v.to_json()
+        let back: Value = Value.from_json(j)?
+        assert back == v
+    }
+}
+
+test "property set algebra commutativity and absorption laws" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let a_items: Vec<Value> = Vec.new()
+        let b_items: Vec<Value> = Vec.new()
+        let na: u64 = t.pick(6u64)
+        let nb: u64 = t.pick(6u64)
+        for _ in 0u64..na { a_items.push(Value.Int(t.pick(10u64).to_i64())) }
+        for _ in 0u64..nb { b_items.push(Value.Int(t.pick(10u64).to_i64())) }
+        let a: Value = Value.make_set(move a_items)
+        let b: Value = Value.make_set(move b_items)
+
+        let u1: Value = set_union(a, b) ?? Value.Undefined
+        let u2: Value = set_union(b, a) ?? Value.Undefined
+        assert u1 == u2
+
+        let i1: Value = set_intersection(a, b) ?? Value.Undefined
+        let i2: Value = set_intersection(b, a) ?? Value.Undefined
+        assert i1 == i2
+
+        let d_self: Value = set_difference(a, a) ?? Value.Undefined
+        assert d_self == Value.empty_set()
+
+        // Absorption: A | (A & B) == A
+        let abs_u: Value = set_union(a, i1) ?? Value.Undefined
+        assert abs_u == a
+    }
+}
+
+test "property ipv4 cidr containment implies intersection and zero-prefix contains all" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..20u64 {
+        let o1: u64 = t.pick(256u64)
+        let o2: u64 = t.pick(256u64)
+        let o3: u64 = t.pick(256u64)
+        let o4: u64 = t.pick(256u64)
+        let p1: u64 = t.pick(33u64)
+        let p2: u64 = if p1 == 32u64 { 32u64 } else { p1 + t.pick(33u64 - p1) }
+        let ip: str = "${o1}.${o2}.${o3}.${o4}"
+        let c1: str = "${ip}/${p1}"
+        let c2: str = "${ip}/${p2}"
+
+        assert eval_builtin("net.cidr_is_valid", [Value.String(c1.clone())]) == Value.Bool(true)
+        assert eval_builtin("net.cidr_contains", [Value.String("0.0.0.0/0"), Value.String(ip.clone())]) == Value.Bool(true)
+        assert eval_builtin("net.cidr_contains", [Value.String(c1.clone()), Value.String(c2.clone())]) == Value.Bool(true)
+        assert eval_builtin("net.cidr_intersects", [Value.String(c1.clone()), Value.String(c2.clone())]) == Value.Bool(true)
+        assert eval_builtin("net.cidr_intersects", [Value.String(c2), Value.String(c1)]) == Value.Bool(true)
+    }
+}
+
+test "property parser fuzz resilience never traps on arbitrary ascii token soup" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: [u8; 32] = [
+        'a', 'b', '0', '1', ' ', '\n', '#', '"', '`', '[', ']', '{', '}', '(', ')', ',',
+        '.', ';', ':', '=', '!', '<', '>', '+', '-', '*', '/', '%', '&', '|', '_', '\\',
+    ]
+    for _ in 0u64..25u64 {
+        let len: u64 = t.pick(48u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        for _ in 0u64..len {
+            let idx: u64 = t.pick(32u64)
+            buf.push_byte(alphabet[idx])
+        }
+        let src: str = std.text.from_utf8_lossy(buf.view_of())
+        let q_res: Result<Query, RegoError> = try { parse_query(src)? }
+        let m_res: Result<Module, RegoError> = try { parse_module("fuzz.rego", src)? }
+        let _ = q_res.is_ok()
+        let _ = m_res.is_ok()
+    }
+}

@@ -1,0 +1,11 @@
+/// Pure Blood Open Policy Agent (OPA) Rego v0/v1 policy language engine.
+/// Zero capabilities (`caps: []`), zero `unsafe`, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "rego"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "regex", source: .Blood }
+    ]
+}
