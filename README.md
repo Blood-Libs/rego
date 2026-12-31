@@ -1,5 +1,9 @@
 # `rego` — Pure Blood Open Policy Agent (OPA) Rego v0 / v1 Engine
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rego@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 A clean-room, performance-first implementation of the **Open Policy Agent (OPA) Rego** policy language engine in pure **Blood `v0.0.26`**.
 
 - **Zero capabilities (`caps: []`)**, **0 `unsafe`**, zero FFI, freestanding `wasm32-unknown-unknown` & LLVM native compatible.
@@ -138,6 +142,27 @@ blood test --engine vm
 blood test --engine native
 blood lint
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`6106586146914065089`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 48-rego Benchmark Workload (OPA Rego v1 RBAC + ABAC Policy Evaluation)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.216 ms/call | 4.338 ms/call | **Blood 20.06× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 3232 KiB | 3812 KiB | -15% |
+| **Native ELF binary** (stripped release) | 1556.0 KiB | 2124.0 KiB | -27% |
+| **Release build time** (cold) | 13.4s | 37.0s | 2.8× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.426 ms/call | 7.667 ms/call | **Blood 18.00× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 1368.0 KiB / **485.4 KiB** | 1663.2 KiB / 577.1 KiB | -16% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 902.3 KiB / **370.4 KiB** | 1005.0 KiB / 403.9 KiB | -8% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0` (4.72s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 20.06× faster natively** (`0.216 ms` vs `4.338 ms`) and **Blood is 18.00× faster in WASM32** (-8% `Oz` gz), with `0 unsafe`, `caps: []`, -27% native ELF, and -15% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Attribution
 
