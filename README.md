@@ -15,7 +15,7 @@ A clean-room, performance-first implementation of the **Open Policy Agent (OPA) 
 Add `rego` to your Blood package:
 
 ```sh
-blood pkg add github:Blood-Libs/rego@v0.1.0
+blood pkg add github:Blood-Libs/rego@v0.2.0
 ```
 
 Or declare it in `package.blood`:
@@ -27,7 +27,7 @@ Package {
     deps: [
         Dep {
             name: "rego"
-            source: .Git { url: "https://github.com/Blood-Libs/rego.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/Blood-Libs/rego.git", tag: "v0.2.0" }
             caps: []
         }
     ]

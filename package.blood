@@ -2,7 +2,7 @@
 /// Zero capabilities (`caps: []`), zero `unsafe`, freestanding `wasm32-unknown-unknown` compatible.
 Package {
     name: "rego"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
     deps: [

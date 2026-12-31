@@ -5,6 +5,14 @@ All notable changes to `rego` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Pre-Compiled Fast IR & Direct-Opcode Evaluator (`fast_eval.blood`):** Compiles deterministic Rego clauses (`complete`, boolean `complete`, and `partial set` rules plus array/set comprehensions) once in `Program.add_module` into flat arena `FastExpr` / `FastStmt` / `FastRule` tables with pre-resolved dense integer `rule_id`s, local variable slots (zero-alloc stack-borne views), direct built-in opcodes (`count`, `lower`, `upper`, `startswith`, `contains`, `endswith`, `is_*`, `type_name`), iterative guard execution, zero-`Value.Bool` guard evaluation, and partial-set existential loop short-circuiting.
+- **Zero-Clone View Lookups & Indexed Program Metadata (`eval.blood`, `value.blood`):** Added `ProgramIndex` with dense `rule_id` memoization (`Vec<MemoSlot>` replacing per-eval `Map<str, Value>` hashing), zero-parse fast path for `data.<pkg>.<rule>` in `eval_rule_path`, depth-first in-place environment backtracking (`dfs_run_stmts`), copyable `ProgPath` view projections eliminating full `input`/`base_data` cloning, and small-table linear scans replacing SipHash lookups for typical package/rule/object sizes.
+- **Faster `Value` Operations, Built-ins & RFC 8259 JSON Parser (`value.blood`, `builtins.blood`):** Added zero-clone `view Value` lookup helpers (`object_get_str_view`, `object_get_view`, `array_get_view`, `set_get_view`, `object_find_str_idx`, `object_find_idx`, `object_val_at_view`, `set_find_idx`, `set_at_view`), fast `value_eq`, first-byte short-circuit `fast_str_cmp`, intrinsic `Vec.swap` in small-container insertion sorts, zero-alloc ASCII fast paths in `lower`/`upper` and 1-/2-arg built-in dispatch, and local-cursor unescaped string/integer/object fast paths in `Value.from_json`.
+- **100% API compatibility preserved** (`v0.1.0` -> `v0.2.0`), `caps: []`, `0 unsafe`, `0 lint findings`.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

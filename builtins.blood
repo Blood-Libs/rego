@@ -106,8 +106,8 @@ pub fn eval_binary_op(op: BinOp, a: Value, b: Value) -> Value {
         return Value.Undefined
     }
     match op {
-        .Eq => Value.Bool(value_cmp(a, b) is .Equal),
-        .Neq => Value.Bool(!(value_cmp(a, b) is .Equal)),
+        .Eq => Value.Bool(value_eq(a, b)),
+        .Neq => Value.Bool(!value_eq(a, b)),
         .Lt => Value.Bool(value_cmp(a, b) is .Less),
         .Le => Value.Bool(!(value_cmp(a, b) is .Greater)),
         .Gt => Value.Bool(value_cmp(a, b) is .Greater),
@@ -125,25 +125,87 @@ pub fn eval_binary_op(op: BinOp, a: Value, b: Value) -> Value {
 // --- Built-in helpers: Strings & Unicode ---
 
 priv fn utf8_char_count(s: str) -> u64 {
+    let bs: [u8] = s
+    let n: u64 = bs.len
     let count: u64 = 0u64
-    for _ in s.chars() {
-        count += 1u64
+    let i: u64 = 0u64
+    while i < n {
+        if (bs[i] & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+        i += 1u64
     }
     count
 }
 
 priv fn str_to_lower(s: str) -> str {
-    let out: str = std.text.with_capacity(s.len())
-    for ch in s.chars() {
-        std.text.push_char(mut out, std.text.lower_char(ch))
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    let needs_change: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b >= 128u8 {
+            let out: str = std.text.with_capacity(n)
+            for ch in s.chars() {
+                std.text.push_char(mut out, std.text.lower_char(ch))
+            }
+            return out
+        }
+        if b >= 'A' && b <= 'Z' {
+            needs_change = true
+        }
+        i += 1u64
+    }
+    if !needs_change {
+        return s.clone()
+    }
+    let out: str = std.text.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let b: u8 = bs[j]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b & 127u8)
+        }
+        j += 1u64
     }
     out
 }
 
 priv fn str_to_upper(s: str) -> str {
-    let out: str = std.text.with_capacity(s.len())
-    for ch in s.chars() {
-        std.text.push_char(mut out, std.text.upper_char(ch))
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    let needs_change: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b >= 128u8 {
+            let out: str = std.text.with_capacity(n)
+            for ch in s.chars() {
+                std.text.push_char(mut out, std.text.upper_char(ch))
+            }
+            return out
+        }
+        if b >= 'a' && b <= 'z' {
+            needs_change = true
+        }
+        i += 1u64
+    }
+    if !needs_change {
+        return s.clone()
+    }
+    let out: str = std.text.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let b: u8 = bs[j]
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b & 127u8)
+        }
+        j += 1u64
     }
     out
 }
@@ -1112,11 +1174,87 @@ pub fn is_builtin(name: str) -> bool {
         || name == "bits.negate" || name == "bits.lsh" || name == "bits.rsh"
 }
 
+/// Fast zero-allocation dispatch for hot 1-argument OPA built-ins (`count`, `lower`, `upper`, etc.).
+/// Returns `.Some(val)` if handled directly, or `.None` to fall back to general `eval_builtin`.
+pub fn eval_builtin_1_fast(name: str, a0: Value) -> Option<Value> {
+    if a0.is_undefined() {
+        return .Some(Value.Undefined)
+    }
+    if name == "count" {
+        return .Some(match a0 {
+            .Array(xs) => Value.Int(xs.len().to_i64()),
+            .Set(xs) => Value.Int(xs.len().to_i64()),
+            .Object(xs) => Value.Int(xs.len().to_i64()),
+            .String(s) => Value.Int(utf8_char_count(s).to_i64()),
+            _ => Value.Undefined,
+        })
+    }
+    if name == "lower" {
+        return .Some(match a0 {
+            .String(s) => Value.String(str_to_lower(s)),
+            _ => Value.Undefined,
+        })
+    }
+    if name == "upper" {
+        return .Some(match a0 {
+            .String(s) => Value.String(str_to_upper(s)),
+            _ => Value.Undefined,
+        })
+    }
+    if name == "is_string" { return .Some(Value.Bool(a0 is .String(_))) }
+    if name == "is_number" { return .Some(Value.Bool(a0.is_number())) }
+    if name == "is_boolean" { return .Some(Value.Bool(a0 is .Bool(_))) }
+    if name == "is_array" { return .Some(Value.Bool(a0 is .Array(_))) }
+    if name == "is_set" { return .Some(Value.Bool(a0 is .Set(_))) }
+    if name == "is_object" { return .Some(Value.Bool(a0 is .Object(_))) }
+    if name == "is_null" { return .Some(Value.Bool(a0 is .Null)) }
+    if name == "type_name" { return .Some(Value.String(a0.type_name())) }
+    .None
+}
+
+/// Fast zero-allocation dispatch for hot 2-argument OPA built-ins (`startswith`, `contains`, `endswith`, etc.).
+/// Returns `.Some(val)` if handled directly, or `.None` to fall back to general `eval_builtin`.
+pub fn eval_builtin_2_fast(name: str, a0: Value, a1: Value) -> Option<Value> {
+    if a0.is_undefined() || a1.is_undefined() {
+        return .Some(Value.Undefined)
+    }
+    if name == "startswith" {
+        return .Some(match (a0, a1) {
+            (.String(s), .String(pre)) => Value.Bool(s.starts_with(pre)),
+            _ => Value.Undefined,
+        })
+    }
+    if name == "contains" {
+        return .Some(match (a0, a1) {
+            (.String(s), .String(sub)) => Value.Bool(s.contains(sub)),
+            _ => Value.Undefined,
+        })
+    }
+    if name == "endswith" {
+        return .Some(match (a0, a1) {
+            (.String(s), .String(suf)) => Value.Bool(s.ends_with(suf)),
+            _ => Value.Undefined,
+        })
+    }
+    .None
+}
+
 /// Evaluates an OPA built-in function call. Returns `Value.Undefined` on invalid arity/types/domain.
 pub fn eval_builtin(name: str, args: [Value]) -> Value {
     for i in 0u64..args.len {
         if args[i].is_undefined() {
             return Value.Undefined
+        }
+    }
+
+    // Hot-path dispatch for the most frequent built-ins
+    if args.len == 1u64 {
+        if eval_builtin_1_fast(name, args[0]) is .Some(v) {
+            return v
+        }
+    } else if args.len == 2u64 {
+        if eval_builtin_2_fast(name, args[0], args[1]) is .Some(v) {
+            return v
         }
     }
 
@@ -2028,64 +2166,61 @@ pub fn eval_builtin(name: str, args: [Value]) -> Value {
 
 // --- Aggregate & Collection Sub-helpers ---
 
+priv fn eval_sum_or_prod_slice(xs: [Value], is_sum: bool) -> Value {
+    let acc: Value = Value.Int(if is_sum { 0i64 } else { 1i64 })
+    for i in 0u64..xs.len {
+        acc = if is_sum { arith_add(acc, xs[i]) } else { arith_mul(acc, xs[i]) }
+        if acc.is_undefined() { return Value.Undefined }
+    }
+    acc
+}
+
 priv fn eval_sum_or_prod(coll: Value, is_sum: bool) -> Value {
-    let items: Option<Vec<Value>> = match coll {
-        .Array(xs) => .Some(xs.clone()),
-        .Set(xs) => .Some(xs.clone()),
-        _ => .None,
+    match coll {
+        .Array(xs) => eval_sum_or_prod_slice(xs.view_of(), is_sum),
+        .Set(xs) => eval_sum_or_prod_slice(xs.view_of(), is_sum),
+        _ => Value.Undefined,
     }
-    if items is .Some(xs) {
-        let acc: Value = Value.Int(if is_sum { 0i64 } else { 1i64 })
-        for i in 0u64..xs.len() {
-            acc = if is_sum { arith_add(acc, xs[i]) } else { arith_mul(acc, xs[i]) }
-            if acc.is_undefined() { return Value.Undefined }
+}
+
+priv fn eval_min_or_max_slice(xs: [Value], is_max: bool) -> Value {
+    if xs.is_empty() { return Value.Undefined }
+    let best_idx: u64 = 0u64
+    for i in 1u64..xs.len {
+        let c: Ordering = value_cmp(xs[i], xs[best_idx])
+        if (is_max && (c is .Greater)) || (!is_max && (c is .Less)) {
+            best_idx = i
         }
-        acc
-    } else {
-        Value.Undefined
     }
+    xs[best_idx].clone()
 }
 
 priv fn eval_min_or_max(coll: Value, is_max: bool) -> Value {
-    let items: Option<Vec<Value>> = match coll {
-        .Array(xs) => .Some(xs.clone()),
-        .Set(xs) => .Some(xs.clone()),
-        _ => .None,
-    }
-    if items is .Some(xs) {
-        if xs.is_empty() { return Value.Undefined }
-        let best: Value = xs[0].clone()
-        for i in 1u64..xs.len() {
-            let c: Ordering = value_cmp(xs[i], best)
-            if (is_max && (c is .Greater)) || (!is_max && (c is .Less)) {
-                best = xs[i].clone()
-            }
-        }
-        best
-    } else {
-        Value.Undefined
+    match coll {
+        .Array(xs) => eval_min_or_max_slice(xs.view_of(), is_max),
+        .Set(xs) => eval_min_or_max_slice(xs.view_of(), is_max),
+        _ => Value.Undefined,
     }
 }
 
-priv fn eval_concat(delim: str, coll: Value) -> Value {
-    let items: Option<Vec<Value>> = match coll {
-        .Array(xs) => .Some(xs.clone()),
-        .Set(xs) => .Some(xs.clone()),
-        _ => .None,
-    }
-    if items is .Some(xs) {
-        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        for i in 0u64..xs.len() {
-            if i > 0u64 { out.push_str(delim) }
-            match xs[i] {
-                .String(s) => out.push_str(s),
-                _ => return Value.Undefined,
-            }
+priv fn eval_concat_slice(delim: str, xs: [Value]) -> Value {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..xs.len {
+        if i > 0u64 { out.push_str(delim) }
+        match xs[i] {
+            .String(s) => out.push_str(s),
+            _ => return Value.Undefined,
         }
-        let joined: str = out.to_str() catch { std.Malformed {} => return Value.Undefined }
-        Value.String(move joined)
-    } else {
-        Value.Undefined
+    }
+    let joined: str = out.to_str() catch { std.Malformed {} => return Value.Undefined }
+    Value.String(move joined)
+}
+
+priv fn eval_concat(delim: str, coll: Value) -> Value {
+    match coll {
+        .Array(xs) => eval_concat_slice(delim, xs.view_of()),
+        .Set(xs) => eval_concat_slice(delim, xs.view_of()),
+        _ => Value.Undefined,
     }
 }
 

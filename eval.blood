@@ -1,4 +1,5 @@
-/// OPA Rego backtracking evaluator with bidirectional unification, rule memoization,
+/// OPA Rego backtracking evaluator with pre-indexed rule dispatch, zero-clone `view` lookups,
+/// depth-first in-place environment backtracking, bidirectional unification, dense rule memoization,
 /// recursion detection, `with` override scoping, comprehensions, `some`/`every`, and multi-package resolution.
 namespace rego
 
@@ -20,6 +21,18 @@ pub fn Env.get(env: Env, name: str) -> Option<Value> {
         i -= 1u64
         if env.bindings[i].0 == name {
             return .Some(env.bindings[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Zero-clone read-only view lookup of a local binding in `env`.
+pub fn Env.get_view(env: Env, name: str) -> Option<view Value> from { env } {
+    let i: u64 = env.bindings.len()
+    while i > 0u64 {
+        i -= 1u64
+        if env.bindings[i].0 == name {
+            return .Some(env.bindings[i].1)
         }
     }
     .None
@@ -65,6 +78,226 @@ pub fn Env.to_object(env: Env) -> Value {
     Value.make_object(move entries)
 }
 
+priv fn pbinds_has(p0n: str, p1n: str, name: str) -> bool {
+    (!p1n.is_empty() && p1n == name) || (!p0n.is_empty() && p0n == name)
+}
+
+priv fn pbinds_get_view(p0n: str, p0v: Value, p1n: str, p1v: Value, name: str) -> Option<view Value> from { p0v, p1v } {
+    if !p1n.is_empty() && p1n == name {
+        return .Some(p1v)
+    }
+    if !p0n.is_empty() && p0n == name {
+        return .Some(p0v)
+    }
+    .None
+}
+
+priv fn merge_env_with_pbinds(env: Env, p0n: str, p0v: Value, p1n: str, p1v: Value) -> Env {
+    let out: Env = env.clone()
+    if !p0n.is_empty() {
+        out.bind(p0n, p0v.clone())
+    }
+    if !p1n.is_empty() {
+        out.bind(p1n, p1v.clone())
+    }
+    out
+}
+
+// --- Pre-Indexed Program Metadata ---
+
+@derive(Copy)
+priv struct RuleClauseRef {
+    priv mod_idx: u64,
+    priv rule_idx: u64,
+}
+
+@derive(Copy)
+priv struct FuncClauseRef {
+    priv mod_idx: u64,
+    priv rule_idx: u64,
+    priv arity: u64,
+}
+
+priv struct RuleGroup {
+    priv full_key: str,
+    priv pkg_path: Vec<str>,
+    priv name: str,
+    priv clauses: Vec<RuleClauseRef>,
+    priv defaults: Vec<RuleClauseRef>,
+    priv has_complete: bool,
+    priv has_partial_set: bool,
+    priv has_partial_obj: bool,
+    priv has_ref_head: bool,
+    priv has_default: bool,
+    priv all_bool_complete: bool,
+}
+
+priv struct PkgIndex {
+    priv pkg_str: str,
+    priv parts: Vec<str>,
+    priv rules: Map<str, u64>,
+    priv rule_names: Vec<str>,
+    priv rule_ids: Vec<u64>,
+    priv funcs: Map<str, Vec<FuncClauseRef>>,
+}
+
+priv struct ProgramIndex {
+    priv rule_groups: Vec<RuleGroup>,
+    priv pkgs: Vec<PkgIndex>,
+    priv pkg_by_str: Map<str, u64>,
+    priv pkg_prefixes: Set<str>,
+    priv mod_to_pkg: Vec<u64>,
+    priv mod_imports: Vec<Map<str, Vec<str>>>,
+}
+
+priv fn ProgramIndex.empty() -> ProgramIndex {
+    ProgramIndex {
+        rule_groups: Vec.new(),
+        pkgs: Vec.new(),
+        pkg_by_str: Map.new(),
+        pkg_prefixes: Set.new(),
+        mod_to_pkg: Vec.new(),
+        mod_imports: Vec.new(),
+    }
+}
+
+priv fn get_or_create_pkg(mut idx: ProgramIndex, parts: [str]) -> u64 {
+    let pstr: str = join_pkg_path(parts)
+    if idx.pkg_by_str.get_view_str(pstr) is .Some(pid) {
+        return pid
+    }
+    let pid: u64 = idx.pkgs.len()
+    let owned_parts: Vec<str> = Vec.with_capacity(parts.len)
+    for i in 0u64..parts.len {
+        owned_parts.push(parts[i].clone())
+    }
+    idx.pkgs.push(PkgIndex {
+        pkg_str: pstr.clone(),
+        parts: move owned_parts,
+        rules: Map.new(),
+        rule_names: Vec.new(),
+        rule_ids: Vec.new(),
+        funcs: Map.new(),
+    })
+    idx.pkg_by_str.insert(pstr.clone(), pid)
+    // Register all prefixes (including empty prefix if non-empty, and full path)
+    let _ = idx.pkg_prefixes.insert("")
+    let acc: str = ""
+    for i in 0u64..parts.len {
+        if i > 0u64 { acc.push(".") }
+        acc.push(parts[i])
+        let _ = idx.pkg_prefixes.insert(acc.clone())
+    }
+    pid
+}
+
+priv fn get_or_create_rule_group(mut idx: ProgramIndex, pkg_id: u64, rule_name: str) -> u64 {
+    if idx.pkgs[pkg_id].rules.get_view_str(rule_name) is .Some(rid) {
+        return rid
+    }
+    let rid: u64 = idx.rule_groups.len()
+    let pstr: str = idx.pkgs[pkg_id].pkg_str.clone()
+    let full_key: str = if pstr.is_empty() {
+        "data.${rule_name}"
+    } else {
+        "data.${pstr}.${rule_name}"
+    }
+    let pparts: Vec<str> = idx.pkgs[pkg_id].parts.clone()
+    idx.rule_groups.push(RuleGroup {
+        full_key: move full_key,
+        pkg_path: move pparts,
+        name: rule_name.clone(),
+        clauses: Vec.new(),
+        defaults: Vec.new(),
+        has_complete: false,
+        has_partial_set: false,
+        has_partial_obj: false,
+        has_ref_head: false,
+        has_default: false,
+        all_bool_complete: true,
+    })
+    idx.pkgs[pkg_id].rules.insert(rule_name.clone(), rid)
+    idx.pkgs[pkg_id].rule_names.push(rule_name.clone())
+    idx.pkgs[pkg_id].rule_ids.push(rid)
+    rid
+}
+
+priv fn index_module(mut idx: ProgramIndex, m: Module, mi: u64) {
+    let pkg_id: u64 = get_or_create_pkg(mut idx, m.package_path.view_of())
+    idx.mod_to_pkg.push(pkg_id)
+
+    let imp_map: Map<str, Vec<str>> = Map.new()
+    for i in 0u64..m.imports.len() {
+        let p: [str] = m.imports[i].path.view_of()
+        if p.is_empty() { continue }
+        if p[0] == "rego" || p[0] == "future" { continue }
+        let alias_str: str = match m.imports[i].alias {
+            .Some(a) => a.clone(),
+            .None => p[p.len - 1u64].clone(),
+        }
+        imp_map.insert(move alias_str, m.imports[i].path.clone())
+    }
+    idx.mod_imports.push(move imp_map)
+
+    for ri in 0u64..m.rules.len() {
+        match m.rules[ri] {
+            .Function { name, params, .. } => {
+                let fref: FuncClauseRef = FuncClauseRef { mod_idx: mi, rule_idx: ri, arity: params.len() }
+                if idx.pkgs[pkg_id].funcs.get_view_str(name) is .Some(existing) {
+                    let next_list: Vec<FuncClauseRef> = existing.to_owned()
+                    next_list.push(fref)
+                    idx.pkgs[pkg_id].funcs.insert(name.clone(), move next_list)
+                } else {
+                    let list: Vec<FuncClauseRef> = Vec.with_capacity(1u64)
+                    list.push(fref)
+                    idx.pkgs[pkg_id].funcs.insert(name.clone(), move list)
+                }
+            },
+            .Default { path, .. } => {
+                if !path.is_empty() {
+                    let rid: u64 = get_or_create_rule_group(mut idx, pkg_id, path[0])
+                    idx.rule_groups[rid].has_default = true
+                    if path.len() > 1u64 {
+                        idx.rule_groups[rid].has_ref_head = true
+                        idx.rule_groups[rid].all_bool_complete = false
+                    }
+                    idx.rule_groups[rid].defaults.push(RuleClauseRef { mod_idx: mi, rule_idx: ri })
+                }
+            },
+            .Complete { name, ref_tail, value, else_branch, .. } => {
+                let rid: u64 = get_or_create_rule_group(mut idx, pkg_id, name)
+                idx.rule_groups[rid].has_complete = true
+                if !ref_tail.is_empty() {
+                    idx.rule_groups[rid].has_ref_head = true
+                    idx.rule_groups[rid].all_bool_complete = false
+                }
+                if value.is_some() || else_branch.is_some() {
+                    idx.rule_groups[rid].all_bool_complete = false
+                }
+                idx.rule_groups[rid].clauses.push(RuleClauseRef { mod_idx: mi, rule_idx: ri })
+            },
+            .PartialSet { name, ref_tail, .. } => {
+                let rid: u64 = get_or_create_rule_group(mut idx, pkg_id, name)
+                idx.rule_groups[rid].has_partial_set = true
+                idx.rule_groups[rid].all_bool_complete = false
+                if !ref_tail.is_empty() {
+                    idx.rule_groups[rid].has_ref_head = true
+                }
+                idx.rule_groups[rid].clauses.push(RuleClauseRef { mod_idx: mi, rule_idx: ri })
+            },
+            .PartialObject { name, ref_tail, .. } => {
+                let rid: u64 = get_or_create_rule_group(mut idx, pkg_id, name)
+                idx.rule_groups[rid].has_partial_obj = true
+                idx.rule_groups[rid].all_bool_complete = false
+                if !ref_tail.is_empty() {
+                    idx.rule_groups[rid].has_ref_head = true
+                }
+                idx.rule_groups[rid].clauses.push(RuleClauseRef { mod_idx: mi, rule_idx: ri })
+            },
+        }
+    }
+}
+
 // --- Program & Evaluation State ---
 
 /// Immutable snapshot of loaded policy modules, base data, and input document.
@@ -72,6 +305,27 @@ pub struct Program {
     pub modules: Vec<Module>,
     pub base_data: Value,
     pub input: Value,
+    priv undef_val: Value,
+    priv index: ProgramIndex,
+    priv fast: FastProgram,
+}
+
+pub fn Program.new() -> Program {
+    Program {
+        modules: Vec.new(),
+        base_data: Value.empty_object(),
+        input: Value.Undefined,
+        undef_val: Value.Undefined,
+        index: ProgramIndex.empty(),
+        fast: fast_program_empty(),
+    }
+}
+
+pub fn Program.add_module(mut p: Program, move m: Module) {
+    let mi: u64 = p.modules.len()
+    index_module(mut p.index, m, mi)
+    p.modules.push(move m)
+    p.fast = compile_fast_program(p)
 }
 
 /// Active `with target as value` override entry on the evaluation stack.
@@ -82,23 +336,55 @@ priv struct WithOverride {
     priv func_target: Option<Vec<str>>,
 }
 
-/// Mutable per-evaluation state (rule memoization cache, recursion guard, `with` stack, depth).
+/// Dense memoization slot indexed by `rule_id`.
+priv enum MemoSlot {
+    Empty,
+    Active,
+    Ready(Value),
+}
+
+/// Mutable per-evaluation state (dense rule memoization table, recursion guard, `with` stack, depth).
 pub struct EvalState {
-    priv memo: Map<str, Value>,
-    priv active_rules: Vec<str>,
+    priv memo_slots: Vec<MemoSlot>,
+    priv active_with_rules: Vec<u64>,
     priv with_stack: Vec<WithOverride>,
     priv depth: u64,
 }
 
 pub fn EvalState.new() -> EvalState {
     EvalState {
-        memo: Map.new(),
-        active_rules: Vec.new(),
+        memo_slots: Vec.new(),
+        active_with_rules: Vec.new(),
         with_stack: Vec.new(),
         depth: 0u64,
     }
 }
 
+pub fn EvalState.for_program(prog: Program) -> EvalState {
+    let n: u64 = prog.index.rule_groups.len()
+    let slots: Vec<MemoSlot> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        slots.push(MemoSlot.Empty)
+    }
+    EvalState {
+        memo_slots: move slots,
+        active_with_rules: Vec.new(),
+        with_stack: Vec.new(),
+        depth: 0u64,
+    }
+}
+
+@inline
+priv fn ensure_memo_slots(mut st: EvalState, n: u64) {
+    if st.memo_slots.len() < n {
+        st.memo_slots.reserve(n - st.memo_slots.len())
+        while st.memo_slots.len() < n {
+            st.memo_slots.push(MemoSlot.Empty)
+        }
+    }
+}
+
+@inline
 priv fn state_enter(mut st: EvalState) fails { RegoError } {
     if st.depth >= MAX_DEPTH {
         fail RegoError.depth_limit(MAX_DEPTH)
@@ -106,29 +392,24 @@ priv fn state_enter(mut st: EvalState) fails { RegoError } {
     st.depth += 1u64
 }
 
+@inline
 priv fn state_leave(mut st: EvalState) {
     if st.depth > 0u64 {
         st.depth -= 1u64
     }
 }
 
-// --- Path & Package Helpers ---
+// --- Path & Indexed Package Helpers ---
 
 pub fn join_pkg_path(parts: [str]) -> str {
+    if parts.is_empty() { return "" }
+    if parts.len == 1u64 { return parts[0].clone() }
     let out: str = ""
     for i in 0u64..parts.len {
         if i > 0u64 { out.push(".") }
         out.push(parts[i])
     }
     out
-}
-
-priv fn pkg_matches_parts(pkg: [str], target: [str]) -> bool {
-    if pkg.len != target.len { return false }
-    for i in 0u64..pkg.len {
-        if pkg[i] != target[i] { return false }
-    }
-    true
 }
 
 priv fn pkg_starts_with(pkg: [str], prefix: [str]) -> bool {
@@ -139,121 +420,677 @@ priv fn pkg_starts_with(pkg: [str], prefix: [str]) -> bool {
     true
 }
 
-priv fn rule_name_of(r: Rule) -> view str {
-    match r {
-        .Default { path, .. } => if path.is_empty() { "" } else { path[0][0..path[0].len()] },
-        .Complete { name, .. } => name[0..name.len()],
-        .PartialSet { name, .. } => name[0..name.len()],
-        .PartialObject { name, .. } => name[0..name.len()],
-        .Function { name, .. } => name[0..name.len()],
+priv fn lookup_pkg_id_str(prog: Program, pstr: str) -> Option<u64> {
+    let n: u64 = prog.index.pkgs.len()
+    if n <= 8u64 {
+        for i in 0u64..n {
+            if prog.index.pkgs[i].pkg_str == pstr { return .Some(i) }
+        }
+        return .None
     }
+    prog.index.pkg_by_str.get_cloned_str(pstr)
 }
 
-/// Returns `true` if any module in package `pkg` defines a non-function rule named `name`.
+priv fn lookup_pkg_id_parts(prog: Program, pkg: [str]) -> Option<u64> {
+    if pkg.is_empty() {
+        return lookup_pkg_id_str(prog, "")
+    }
+    if pkg.len == 1u64 {
+        return lookup_pkg_id_str(prog, pkg[0])
+    }
+    let key: str = join_pkg_path(pkg)
+    lookup_pkg_id_str(prog, key)
+}
+
+@inline
+priv fn lookup_rule_id_in_pkg_id(prog: Program, pkg_id: u64, name: str) -> Option<u64> {
+    let n: u64 = prog.index.pkgs[pkg_id].rule_names.len()
+    if n <= 16u64 {
+        for i in 0u64..n {
+            if prog.index.pkgs[pkg_id].rule_names[i] == name {
+                return .Some(prog.index.pkgs[pkg_id].rule_ids[i])
+            }
+        }
+        return .None
+    }
+    prog.index.pkgs[pkg_id].rules.get_cloned_str(name)
+}
+
+priv fn lookup_rule_id(prog: Program, pkg: [str], name: str) -> Option<u64> {
+    if lookup_pkg_id_parts(prog, pkg) is .Some(pid) {
+        return lookup_rule_id_in_pkg_id(prog, pid, name)
+    }
+    .None
+}
+
 priv fn package_has_rule(prog: Program, pkg: [str], name: str) -> bool {
-    for mi in 0u64..prog.modules.len() {
-        if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-        for ri in 0u64..prog.modules[mi].rules.len() {
-            match prog.modules[mi].rules[ri] {
-                .Function { .. } => {},
-                .Default { path, .. } => {
-                    if !path.is_empty() && path[0] == name { return true }
-                },
-                .Complete { name: rn, .. } => {
-                    if rn == name { return true }
-                },
-                .PartialSet { name: rn, .. } => {
-                    if rn == name { return true }
-                },
-                .PartialObject { name: rn, .. } => {
-                    if rn == name { return true }
-                },
-            }
+    lookup_rule_id(prog, pkg, name).is_some()
+}
+
+priv fn package_has_function_by_pid(prog: Program, pkg_id: u64, name: str, arity: u64) -> bool {
+    if prog.index.pkgs[pkg_id].funcs.is_empty() { return false }
+    if prog.index.pkgs[pkg_id].funcs.get_view_str(name) is .Some(list) {
+        for i in 0u64..list.len() {
+            if list[i].arity == arity { return true }
         }
     }
     false
 }
 
-/// Returns `true` if any module in package `pkg` defines a function named `name` with `arity` params.
 priv fn package_has_function(prog: Program, pkg: [str], name: str, arity: u64) -> bool {
-    for mi in 0u64..prog.modules.len() {
-        if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-        for ri in 0u64..prog.modules[mi].rules.len() {
-            match prog.modules[mi].rules[ri] {
-                .Function { name: fn_name, params, .. } => {
-                    if fn_name == name && params.len() == arity { return true }
-                },
-                _ => {},
-            }
-        }
+    if lookup_pkg_id_parts(prog, pkg) is .Some(pid) {
+        return package_has_function_by_pid(prog, pid, name, arity)
     }
     false
 }
 
-/// Returns `true` if `pkg` is a package or strict prefix of any loaded module's package.
 priv fn has_package_or_prefix(prog: Program, prefix: [str]) -> bool {
-    for mi in 0u64..prog.modules.len() {
-        if pkg_starts_with(prog.modules[mi].package_path.view_of(), prefix) {
-            return true
+    if prefix.is_empty() {
+        return !prog.modules.is_empty()
+    }
+    if prefix.len == 1u64 {
+        return prog.index.pkg_prefixes.contains(prefix[0])
+    }
+    let key: str = join_pkg_path(prefix)
+    prog.index.pkg_prefixes.contains(key)
+}
+
+/// Zero-clone check if `name` is an import alias in module `mod_idx`.
+priv fn mod_has_import(prog: Program, mod_idx: Option<u64>, name: str) -> bool {
+    if mod_idx is .Some(mi) {
+        if mi < prog.index.mod_imports.len() {
+            if prog.index.mod_imports[mi].is_empty() { return false }
+            return prog.index.mod_imports[mi].get_view_str(name).is_some()
         }
     }
     false
 }
 
-/// Resolves an import alias in module `mod_idx` (if `mod_idx < prog.modules.len()`).
-/// Returns the imported path (e.g. `["data", "foo", "bar"]` or `["input", "user"]`).
+/// Resolves an import alias in module `mod_idx` (if present).
 priv fn lookup_import(prog: Program, mod_idx: Option<u64>, name: str) -> Option<Vec<str>> {
     if mod_idx is .Some(mi) {
-        if mi >= prog.modules.len() { return .None }
-        let imps: [Import] = prog.modules[mi].imports.view_of()
-        for i in 0u64..imps.len {
-            let p: [str] = imps[i].path.view_of()
-            if p.is_empty() { continue }
-            if p[0] == "rego" || p[0] == "future" { continue }
-            let eff_alias: view str = match imps[i].alias {
-                .Some(a) => a[0..a.len()],
-                .None => p[p.len - 1u64][0..p[p.len - 1u64].len()],
-            }
-            if eff_alias == name {
-                return .Some(imps[i].path.clone())
+        if mi < prog.index.mod_imports.len() {
+            if prog.index.mod_imports[mi].is_empty() { return .None }
+            if prog.index.mod_imports[mi].get_view_str(name) is .Some(path) {
+                return .Some(path.to_owned())
             }
         }
     }
     .None
 }
 
-/// Looks up a path of string keys inside `base_data`.
-priv fn lookup_base_data_str(base: Value, path: [str]) -> Option<Value> {
-    let cur: Value = base.clone()
+/// Zero-clone view lookup of a path of string keys inside `base_data`.
+priv fn lookup_base_data_str_view(base: Value, path: [str]) -> Option<view Value> from { base } {
+    let cur: view Value = base
     for i in 0u64..path.len {
-        if cur.object_get_str(path[i]) is .Some(next) {
-            cur = move next
+        if cur.object_get_str_view(path[i]) is .Some(next) {
+            cur = next
         } else {
             return .None
         }
     }
-    .Some(move cur)
+    .Some(cur)
 }
 
-/// Returns `true` if `name` is resolvable as a known non-local identifier in the current scope
-/// (`input`, `data`, bound in `env`, import alias, same-package rule, or base_data under current pkg).
-priv fn is_unbound_local_var(prog: Program, mod_idx: Option<u64>, env: Env, name: str) -> bool {
+/// Looks up a path of string keys inside `base_data` (cloning only the final found node).
+priv fn lookup_base_data_str(base: Value, path: [str]) -> Option<Value> {
+    if lookup_base_data_str_view(base, path) is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` if `name` is an unbound local variable in the current scope.
+priv fn is_unbound_local_var_ext(
+    prog: Program,
+    mod_idx: Option<u64>,
+    env: Env,
+    p0n: str,
+    p1n: str,
+    name: str,
+) -> bool {
     if name == "_" { return true }
     if name == "input" || name == "data" { return false }
+    if pbinds_has(p0n, p1n, name) { return false }
     if env.has_binding(name) { return false }
     if env.is_declared(name) { return true }
-    if lookup_import(prog, mod_idx, name).is_some() { return false }
+    if mod_has_import(prog, mod_idx, name) { return false }
     if mod_idx is .Some(mi) {
-        if mi < prog.modules.len() {
-            let pkg: [str] = prog.modules[mi].package_path.view_of()
-            if package_has_rule(prog, pkg, name) { return false }
-            let full: Vec<str> = prog.modules[mi].package_path.clone()
+        if mi < prog.index.mod_to_pkg.len() {
+            let pid: u64 = prog.index.mod_to_pkg[mi]
+            if lookup_rule_id_in_pkg_id(prog, pid, name).is_some() { return false }
+            // Check base_data under current package without cloning `base_data`!
+            let pkg: [str] = prog.index.pkgs[pid].parts.view_of()
+            if lookup_base_data_str_view(prog.base_data, pkg) is .Some(pkg_node) {
+                if pkg_node.object_get_str_view(name).is_some() { return false }
+            }
+            let full: Vec<str> = prog.index.pkgs[pid].parts.clone()
             full.push(name.clone())
-            if lookup_base_data_str(prog.base_data, full.view_of()).is_some() { return false }
             if has_package_or_prefix(prog, full.view_of()) { return false }
         }
     }
     true
+}
+
+priv fn is_unbound_local_var(prog: Program, mod_idx: Option<u64>, env: Env, name: str) -> bool {
+    is_unbound_local_var_ext(prog, mod_idx, env, "", "", name)
+}
+
+// --- Zero-Clone View Resolution Engine ---
+
+/// Single-step zero-clone key navigation. Returns:
+/// - `.Some(v)` with `v.is_defined()` on hit,
+/// - `.Some(prog.undef_val)` when definitely undefined,
+/// - `.None` when caller should fall back to general evaluation.
+priv fn step_ref_key_view(
+    prog: Program,
+    mod_idx: Option<u64>,
+    st: EvalState,
+    env: Env,
+    p0n: str,
+    p0v: Value,
+    p1n: str,
+    p1v: Value,
+    cur: Value,
+    key: RefKey,
+) -> Option<view Value> from { prog, cur } {
+    match key {
+        .Dot { name, .. } => {
+            if cur.object_get_str_view(name) is .Some(v) { return .Some(v) }
+            return .Some(prog.undef_val)
+        },
+        .Index { expr, .. } => {
+            match expr.view() {
+                .Literal { value: .String(s), .. } => {
+                    if cur.object_get_str_view(s) is .Some(v) { return .Some(v) }
+                    return .Some(prog.undef_val)
+                },
+                .Literal { value: .Int(iv), .. } => {
+                    if cur is .Array(_) {
+                        if iv >= 0i64 {
+                            if cur.array_get_view(iv.to_u64()) is .Some(v) { return .Some(v) }
+                        }
+                        return .Some(prog.undef_val)
+                    }
+                    if cur is .Object(_) {
+                        let iv_val: Value = Value.Int(iv)
+                        if cur.object_find_idx(iv_val) is .Some(idx) {
+                            return cur.object_val_at_view(idx)
+                        }
+                        return .Some(prog.undef_val)
+                    }
+                    if cur is .Set(_) {
+                        let iv_val: Value = Value.Int(iv)
+                        if cur.set_find_idx(iv_val) is .Some(idx) {
+                            return cur.set_at_view(idx)
+                        }
+                        return .Some(prog.undef_val)
+                    }
+                    return .Some(prog.undef_val)
+                },
+                .Wildcard { .. } => return .None,
+                other => {
+                    if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, other) is .Some(kv) {
+                        if kv.is_undefined() {
+                            return .Some(prog.undef_val)
+                        }
+                        if cur is .Object(_) {
+                            if cur.object_find_idx(kv) is .Some(idx) {
+                                return cur.object_val_at_view(idx)
+                            }
+                            return .Some(prog.undef_val)
+                        }
+                        if cur is .Array(_) {
+                            if kv.as_i64() is .Some(iv) {
+                                if iv >= 0i64 {
+                                    if cur.array_get_view(iv.to_u64()) is .Some(v) { return .Some(v) }
+                                }
+                            }
+                            return .Some(prog.undef_val)
+                        }
+                        if cur is .Set(_) {
+                            if cur.set_find_idx(kv) is .Some(idx) {
+                                return cur.set_at_view(idx)
+                            }
+                            return .Some(prog.undef_val)
+                        }
+                        return .Some(prog.undef_val)
+                    }
+                    return .None
+                },
+            }
+        },
+    }
+}
+
+/// Navigates `RefKey` segments from `start` using zero-clone view lookups.
+priv fn walk_keys_prog_view(
+    prog: Program,
+    mod_idx: Option<u64>,
+    st: EvalState,
+    env: Env,
+    p0n: str,
+    p0v: Value,
+    p1n: str,
+    p1v: Value,
+    start: Value,
+    keys: [RefKey],
+) -> Option<view Value> from { prog, start } {
+    if keys.is_empty() {
+        return .Some(start)
+    }
+    if keys.len == 1u64 {
+        return step_ref_key_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, start, keys[0])
+    }
+    if step_ref_key_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, start, keys[0]) is .Some(next) {
+        if next.is_undefined() {
+            return .Some(prog.undef_val)
+        }
+        return walk_keys_prog_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, next, keys[1u64..keys.len])
+    }
+    .None
+}
+
+/// Resolves an expression strictly living in `prog.input` or `prog.base_data` with ZERO clones!
+/// Origin is strictly `from { prog }`, so callers may freely mutate `st` and `env`.
+/// Returns `.Some(v)` (defined hit or `prog.undef_val` for definite undefined) or `.None` (fallback).
+priv fn resolve_prog_view(
+    prog: Program,
+    mod_idx: Option<u64>,
+    st: EvalState,
+    env: Env,
+    p0n: str,
+    p0v: Value,
+    p1n: str,
+    p1v: Value,
+    expr: Expr,
+) -> Option<view Value> from { prog } {
+    if !st.with_stack.is_empty() {
+        return .None
+    }
+    match expr {
+        .Var { name, .. } => {
+            if name == "input" {
+                return if prog.input.is_defined() { .Some(prog.input) } else { .Some(prog.undef_val) }
+            }
+            .None
+        },
+        .Ref { base, keys, .. } => {
+            if base.view() is .Var { name, .. } {
+                if name == "input" {
+                    if prog.input.is_undefined() {
+                        return .Some(prog.undef_val)
+                    }
+                    return walk_keys_prog_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, prog.input, keys.view_of())
+                }
+                if name == "data" {
+                    let ks: [RefKey] = keys.view_of()
+                    if ks.is_empty() {
+                        return .None
+                    }
+                    match ks[0] {
+                        .Dot { name: top, .. } => {
+                            if !prog.index.pkg_prefixes.contains(top) {
+                                let root_empty: [str; 0] = []
+                                if !package_has_rule(prog, root_empty, top) {
+                                    if prog.base_data.object_get_str_view(top) is .Some(top_v) {
+                                        return walk_keys_prog_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, top_v, ks[1u64..ks.len])
+                                    }
+                                    return .Some(prog.undef_val)
+                                }
+                            }
+                        },
+                        .Index { expr: idx0, .. } => {
+                            if idx0.view() is .Literal { value: .String(top), .. } {
+                                if !prog.index.pkg_prefixes.contains(top) {
+                                    let root_empty: [str; 0] = []
+                                    if !package_has_rule(prog, root_empty, top) {
+                                        if prog.base_data.object_get_str_view(top) is .Some(top_v) {
+                                            return walk_keys_prog_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, top_v, ks[1u64..ks.len])
+                                        }
+                                        return .Some(prog.undef_val)
+                                    }
+                                }
+                            }
+                        },
+                    }
+                    return .None
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Copyable index path into `prog.input` or `prog.base_data` (up to depth 6, zero heap allocs).
+/// Separates index resolution (which may read `st`/`env`) from view projection (which borrows only `prog`).
+@derive(Copy)
+priv struct ProgPath {
+    priv root: u8, // 0 = undef, 1 = prog.input, 2 = prog.base_data
+    priv len: u8,
+    priv k0: u8,
+    priv i0: u64,
+    priv k1: u8,
+    priv i1: u64,
+    priv k2: u8,
+    priv i2: u64,
+    priv k3: u8,
+    priv i3: u64,
+    priv k4: u8,
+    priv i4: u64,
+    priv k5: u8,
+    priv i5: u64,
+}
+
+priv fn prog_path_undef() -> ProgPath {
+    ProgPath {
+        root: 0u8, len: 0u8,
+        k0: 0u8, i0: 0u64, k1: 0u8, i1: 0u64, k2: 0u8, i2: 0u64,
+        k3: 0u8, i3: 0u64, k4: 0u8, i4: 0u64, k5: 0u8, i5: 0u64,
+    }
+}
+
+priv fn prog_path_with_root(root: u8) -> ProgPath {
+    ProgPath {
+        root: root, len: 0u8,
+        k0: 0u8, i0: 0u64, k1: 0u8, i1: 0u64, k2: 0u8, i2: 0u64,
+        k3: 0u8, i3: 0u64, k4: 0u8, i4: 0u64, k5: 0u8, i5: 0u64,
+    }
+}
+
+priv fn prog_path_push(mut p: ProgPath, kind: u8, idx: u64) -> bool {
+    if p.len == 0u8 { p.k0 = kind; p.i0 = idx; p.len = 1u8; return true }
+    if p.len == 1u8 { p.k1 = kind; p.i1 = idx; p.len = 2u8; return true }
+    if p.len == 2u8 { p.k2 = kind; p.i2 = idx; p.len = 3u8; return true }
+    if p.len == 3u8 { p.k3 = kind; p.i3 = idx; p.len = 4u8; return true }
+    if p.len == 4u8 { p.k4 = kind; p.i4 = idx; p.len = 5u8; return true }
+    if p.len == 5u8 { p.k5 = kind; p.i5 = idx; p.len = 6u8; return true }
+    false
+}
+
+priv fn step_path_idx(cur: Value, kind: u8, idx: u64) -> Option<view Value> from { cur } {
+    if kind == 0u8 { cur.object_val_at_view(idx) }
+    else if kind == 1u8 { cur.array_get_view(idx) }
+    else { cur.set_at_view(idx) }
+}
+
+/// Projects a `ProgPath` strictly from `prog` (borrows ONLY `prog`, never `st` or `env`).
+priv fn prog_at_path(prog: Program, p: ProgPath) -> Option<view Value> from { prog } {
+    if p.root == 0u8 { return .Some(prog.undef_val) }
+    let cur: view Value = if p.root == 1u8 { prog.input } else { prog.base_data }
+    if p.len >= 1u8 {
+        if step_path_idx(cur, p.k0, p.i0) is .Some(n) { cur = n } else { return .Some(prog.undef_val) }
+    }
+    if p.len >= 2u8 {
+        if step_path_idx(cur, p.k1, p.i1) is .Some(n) { cur = n } else { return .Some(prog.undef_val) }
+    }
+    if p.len >= 3u8 {
+        if step_path_idx(cur, p.k2, p.i2) is .Some(n) { cur = n } else { return .Some(prog.undef_val) }
+    }
+    if p.len >= 4u8 {
+        if step_path_idx(cur, p.k3, p.i3) is .Some(n) { cur = n } else { return .Some(prog.undef_val) }
+    }
+    if p.len >= 5u8 {
+        if step_path_idx(cur, p.k4, p.i4) is .Some(n) { cur = n } else { return .Some(prog.undef_val) }
+    }
+    if p.len >= 6u8 {
+        if step_path_idx(cur, p.k5, p.i5) is .Some(n) { cur = n } else { return .Some(prog.undef_val) }
+    }
+    .Some(cur)
+}
+
+/// Resolves a `Ref`/`Var` into `prog.input` or `prog.base_data` to a copyable `ProgPath`.
+/// Returns `.None` to signal fallback, or `.Some(ProgPath)` (with `root == 0` for definite undefined).
+priv fn resolve_prog_path(
+    prog: Program,
+    mod_idx: Option<u64>,
+    st: EvalState,
+    env: Env,
+    p0n: str,
+    p0v: Value,
+    p1n: str,
+    p1v: Value,
+    expr: Expr,
+) -> Option<ProgPath> {
+    if !st.with_stack.is_empty() {
+        return .None
+    }
+    match expr {
+        .Var { name, .. } => {
+            if name == "input" {
+                return if prog.input.is_defined() { .Some(prog_path_with_root(1u8)) } else { .Some(prog_path_undef()) }
+            }
+            .None
+        },
+        .Ref { base, keys, .. } => {
+            if base.view() is .Var { name, .. } {
+                let ks: [RefKey] = keys.view_of()
+                if ks.len > 6u64 { return .None }
+                let path: ProgPath = prog_path_undef()
+                let cur: view Value = prog.undef_val
+                let start_i: u64 = 0u64
+                if name == "input" {
+                    if prog.input.is_undefined() { return .Some(prog_path_undef()) }
+                    path = prog_path_with_root(1u8)
+                    cur = prog.input
+                } else if name == "data" {
+                    if ks.is_empty() { return .None }
+                    let top_str: Option<view str> = match ks[0] {
+                        .Dot { name: top, .. } => .Some(top[0..top.len()]),
+                        .Index { expr: idx0, .. } => {
+                            if idx0.view() is .Literal { value: .String(top), .. } {
+                                .Some(top[0..top.len()])
+                            } else {
+                                .None
+                            }
+                        },
+                    }
+                    let .Some(top) = top_str else { return .None }
+                    if prog.index.pkg_prefixes.contains(top) { return .None }
+                    let root_empty: [str; 0] = []
+                    if package_has_rule(prog, root_empty, top) { return .None }
+                    let .Some(idx0) = prog.base_data.object_find_str_idx(top) else { return .Some(prog_path_undef()) }
+                    path = prog_path_with_root(2u8)
+                    let _ = prog_path_push(mut path, 0u8, idx0)
+                    let .Some(top_v) = prog.base_data.object_val_at_view(idx0) else { return .Some(prog_path_undef()) }
+                    cur = top_v
+                    start_i = 1u64
+                } else {
+                    return .None
+                }
+                for ki in start_i..ks.len {
+                    match ks[ki] {
+                        .Dot { name: fname, .. } => {
+                            let .Some(idx) = cur.object_find_str_idx(fname) else { return .Some(prog_path_undef()) }
+                            if !prog_path_push(mut path, 0u8, idx) { return .None }
+                            let .Some(nv) = cur.object_val_at_view(idx) else { return .Some(prog_path_undef()) }
+                            cur = nv
+                        },
+                        .Index { expr: kexpr, .. } => {
+                            match kexpr.view() {
+                                .Literal { value: .String(s), .. } => {
+                                    let .Some(idx) = cur.object_find_str_idx(s) else { return .Some(prog_path_undef()) }
+                                    if !prog_path_push(mut path, 0u8, idx) { return .None }
+                                    let .Some(nv) = cur.object_val_at_view(idx) else { return .Some(prog_path_undef()) }
+                                    cur = nv
+                                },
+                                .Literal { value: .Int(iv), .. } => {
+                                    if cur is .Array(_) {
+                                        if iv < 0i64 { return .Some(prog_path_undef()) }
+                                        let u: u64 = iv.to_u64()
+                                        let .Some(nv) = cur.array_get_view(u) else { return .Some(prog_path_undef()) }
+                                        if !prog_path_push(mut path, 1u8, u) { return .None }
+                                        cur = nv
+                                    } else if cur is .Object(_) {
+                                        let iv_val: Value = Value.Int(iv)
+                                        let .Some(idx) = cur.object_find_idx(iv_val) else { return .Some(prog_path_undef()) }
+                                        if !prog_path_push(mut path, 0u8, idx) { return .None }
+                                        let .Some(nv) = cur.object_val_at_view(idx) else { return .Some(prog_path_undef()) }
+                                        cur = nv
+                                    } else if cur is .Set(_) {
+                                        let iv_val: Value = Value.Int(iv)
+                                        let .Some(idx) = cur.set_find_idx(iv_val) else { return .Some(prog_path_undef()) }
+                                        if !prog_path_push(mut path, 2u8, idx) { return .None }
+                                        let .Some(nv) = cur.set_at_view(idx) else { return .Some(prog_path_undef()) }
+                                        cur = nv
+                                    } else {
+                                        return .Some(prog_path_undef())
+                                    }
+                                },
+                                .Wildcard { .. } => return .None,
+                                other => {
+                                    let .Some(kv) = try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, other) else { return .None }
+                                    if kv.is_undefined() { return .Some(prog_path_undef()) }
+                                    if cur is .Object(_) {
+                                        let .Some(idx) = cur.object_find_idx(kv) else { return .Some(prog_path_undef()) }
+                                        if !prog_path_push(mut path, 0u8, idx) { return .None }
+                                        let .Some(nv) = cur.object_val_at_view(idx) else { return .Some(prog_path_undef()) }
+                                        cur = nv
+                                    } else if cur is .Array(_) {
+                                        let .Some(iv) = kv.as_i64() else { return .Some(prog_path_undef()) }
+                                        if iv < 0i64 { return .Some(prog_path_undef()) }
+                                        let u: u64 = iv.to_u64()
+                                        let .Some(nv) = cur.array_get_view(u) else { return .Some(prog_path_undef()) }
+                                        if !prog_path_push(mut path, 1u8, u) { return .None }
+                                        cur = nv
+                                    } else if cur is .Set(_) {
+                                        let .Some(idx) = cur.set_find_idx(kv) else { return .Some(prog_path_undef()) }
+                                        if !prog_path_push(mut path, 2u8, idx) { return .None }
+                                        let .Some(nv) = cur.set_at_view(idx) else { return .Some(prog_path_undef()) }
+                                        cur = nv
+                                    } else {
+                                        return .Some(prog_path_undef())
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+                return .Some(path)
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Resolves a variable name to a read-only `view Value` without mutating `st` or cloning.
+priv fn try_resolve_var_view(
+    prog: Program,
+    mod_idx: Option<u64>,
+    st: EvalState,
+    env: Env,
+    p0n: str,
+    p0v: Value,
+    p1n: str,
+    p1v: Value,
+    name: str,
+) -> Option<view Value> from { prog, st, env, p0v, p1v } {
+    if name == "input" {
+        if !st.with_stack.is_empty() { return .None }
+        return if prog.input.is_defined() { .Some(prog.input) } else { .Some(prog.undef_val) }
+    }
+    if name == "data" { return .None }
+    if pbinds_get_view(p0n, p0v, p1n, p1v, name) is .Some(pv) {
+        return .Some(pv)
+    }
+    if env.get_view(name) is .Some(ev) {
+        return .Some(ev)
+    }
+    if env.is_declared(name) {
+        return .Some(prog.undef_val)
+    }
+    if !st.with_stack.is_empty() {
+        return .None
+    }
+    if mod_idx is .Some(mi) {
+        if mi < prog.index.mod_to_pkg.len() {
+            if !prog.index.mod_imports[mi].is_empty() && prog.index.mod_imports[mi].get_view_str(name).is_some() {
+                return .None
+            }
+            let pid: u64 = prog.index.mod_to_pkg[mi]
+            if lookup_rule_id_in_pkg_id(prog, pid, name) is .Some(rid) {
+                if rid < st.memo_slots.len() {
+                    match st.memo_slots[rid] {
+                        .Ready(v) => return .Some(v),
+                        _ => return .None,
+                    }
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves any read-only expression (`Literal`, `Var`, `Ref` into `input`/`data`/`env`/view-binds/cached rule)
+/// with ZERO clones and ZERO mutation of `st`.
+priv fn try_resolve_any_view(
+    prog: Program,
+    mod_idx: Option<u64>,
+    st: EvalState,
+    env: Env,
+    p0n: str,
+    p0v: Value,
+    p1n: str,
+    p1v: Value,
+    expr: Expr,
+) -> Option<view Value> from { prog, st, env, p0v, p1v, expr } {
+    match expr {
+        .Literal { value, .. } => .Some(value),
+        .Var { name, .. } => try_resolve_var_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, name),
+        .Ref { base, keys, .. } => {
+            if !st.with_stack.is_empty() {
+                return .None
+            }
+            if base.view() is .Var { name, .. } {
+                if name == "input" || name == "data" {
+                    return resolve_prog_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, expr)
+                }
+                if try_resolve_var_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, name) is .Some(base_v) {
+                    if base_v.is_undefined() {
+                        return .Some(prog.undef_val)
+                    }
+                    return walk_keys_prog_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, base_v, keys.view_of())
+                }
+                return .None
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// If `expr` is a bare `.Var` naming an un-memoized same-package rule (and `with_stack` is empty),
+/// evaluates and memoizes that rule in `st.memo_slots` so a subsequent `try_resolve_any_view` hits
+/// with zero cloning!
+priv fn try_prime_rule_var(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    env: Env,
+    p0n: str,
+    p1n: str,
+    expr: Expr,
+) fails { RegoError } {
+    if !st.with_stack.is_empty() { return }
+    if expr is .Var { name, .. } {
+        if name == "input" || name == "data" { return }
+        if pbinds_has(p0n, p1n, name) || env.has_binding(name) || env.is_declared(name) { return }
+        if mod_idx is .Some(mi) {
+            if mi < prog.index.mod_to_pkg.len() {
+                if !prog.index.mod_imports[mi].is_empty() && prog.index.mod_imports[mi].get_view_str(name).is_some() {
+                    return
+                }
+                let pid: u64 = prog.index.mod_to_pkg[mi]
+                if lookup_rule_id_in_pkg_id(prog, pid, name) is .Some(rid) {
+                    ensure_rule_memoized(prog, mut st, rid)?
+                }
+            }
+        }
+    }
 }
 
 // --- `with` Override Patching Helpers ---
@@ -286,8 +1123,8 @@ priv fn effective_input(prog: Program, st: EvalState) -> Value {
 }
 
 /// Checks if a `data.<segs...>` path is directly overridden or prefixed by a `with data...` override.
-/// Returns `.Some(val)` if the path (or an ancestor prefix of it) is directly replaced by a `with` override.
 priv fn lookup_data_with_override(st: EvalState, segs: [str]) -> Option<Value> {
+    if st.with_stack.is_empty() { return .None }
     let i: u64 = st.with_stack.len()
     while i > 0u64 {
         i -= 1u64
@@ -305,18 +1142,17 @@ priv fn lookup_data_with_override(st: EvalState, segs: [str]) -> Option<Value> {
                 true
             }
             if matches {
-                // Found exact or ancestor override! Walk remaining segments into override value.
-                let cur: Value = st.with_stack[i].value.clone()
+                let cur: view Value = st.with_stack[i].value
                 let ok: bool = for j in opath.len..segs.len {
-                    if cur.object_get_str(segs[j]) is .Some(next) {
-                        cur = move next
+                    if cur.object_get_str_view(segs[j]) is .Some(next) {
+                        cur = next
                     } else {
                         break false
                     }
                 } else {
                     true
                 }
-                return if ok { .Some(move cur) } else { .Some(Value.Undefined) }
+                return if ok { .Some(cur.to_owned()) } else { .Some(Value.Undefined) }
             }
         }
     }
@@ -325,6 +1161,7 @@ priv fn lookup_data_with_override(st: EvalState, segs: [str]) -> Option<Value> {
 
 /// Applies any deeper `with data.<segs...>.<subpath> as val` overrides onto a materialized object at `segs`.
 priv fn apply_deeper_data_overrides(st: EvalState, segs: [str], move base: Value) -> Value {
+    if st.with_stack.is_empty() { return base }
     let cur: Value = move base
     for i in 0u64..st.with_stack.len() {
         if st.with_stack[i].root != "data" { continue }
@@ -351,6 +1188,7 @@ priv fn apply_deeper_data_overrides(st: EvalState, segs: [str], move base: Value
 
 /// Checks if a function call path (e.g. `["data", "pkg", "f"]` or `["regex", "match"]`) has a `with` mock.
 priv fn lookup_func_with_override(st: EvalState, full_path: [str]) -> Option<(Value, Option<Vec<str>>)> {
+    if st.with_stack.is_empty() { return .None }
     let i: u64 = st.with_stack.len()
     while i > 0u64 {
         i -= 1u64
@@ -398,9 +1236,90 @@ priv fn expr_has_unbound(prog: Program, mod_idx: Option<u64>, env: Env, expr: Ex
     }
 }
 
+/// Returns `true` if `expr` cannot bind outer variables and produces at most 1 value.
+priv fn expr_is_deterministic(
+    prog: Program,
+    mod_idx: Option<u64>,
+    env: Env,
+    p0n: str,
+    p1n: str,
+    expr: Expr,
+) -> bool {
+    match expr {
+        .Literal { .. } => true,
+        .Var { .. } => true,
+        .Wildcard { .. } => false,
+        .Assign { .. } => false,
+        .Unify { .. } => false,
+        .ArrayComp { .. } => true,
+        .SetComp { .. } => true,
+        .ObjectComp { .. } => true,
+        .Not { .. } => true,
+        .UnaryMinus { inner, .. } => expr_is_deterministic(prog, mod_idx, env, p0n, p1n, inner.view()),
+        .Binary { left, right, .. } => {
+            expr_is_deterministic(prog, mod_idx, env, p0n, p1n, left.view())
+                && expr_is_deterministic(prog, mod_idx, env, p0n, p1n, right.view())
+        },
+        .In { key, val, coll, .. } => {
+            let k_ok: bool = match key {
+                .Some(kb) => expr_is_deterministic(prog, mod_idx, env, p0n, p1n, kb.view()),
+                .None => true,
+            }
+            k_ok
+                && expr_is_deterministic(prog, mod_idx, env, p0n, p1n, val.view())
+                && expr_is_deterministic(prog, mod_idx, env, p0n, p1n, coll.view())
+        },
+        .Call { args, .. } => {
+            for i in 0u64..args.len() {
+                if !expr_is_deterministic(prog, mod_idx, env, p0n, p1n, args[i]) { return false }
+            }
+            true
+        },
+        .Array { items, .. } => {
+            for i in 0u64..items.len() {
+                if !expr_is_deterministic(prog, mod_idx, env, p0n, p1n, items[i]) { return false }
+            }
+            true
+        },
+        .Set { items, .. } => {
+            for i in 0u64..items.len() {
+                if !expr_is_deterministic(prog, mod_idx, env, p0n, p1n, items[i]) { return false }
+            }
+            true
+        },
+        .Object { entries, .. } => {
+            for i in 0u64..entries.len() {
+                if !expr_is_deterministic(prog, mod_idx, env, p0n, p1n, entries[i].0) { return false }
+                if !expr_is_deterministic(prog, mod_idx, env, p0n, p1n, entries[i].1) { return false }
+            }
+            true
+        },
+        .Ref { base, keys, .. } => {
+            if !expr_is_deterministic(prog, mod_idx, env, p0n, p1n, base.view()) { return false }
+            for i in 0u64..keys.len() {
+                if keys[i] is .Index { expr: ke, .. } {
+                    match ke.view() {
+                        .Wildcard { .. } => return false,
+                        .Var { name, .. } => {
+                            if is_unbound_local_var_ext(prog, mod_idx, env, p0n, p1n, name) {
+                                return false
+                            }
+                        },
+                        other => {
+                            if !expr_is_deterministic(prog, mod_idx, env, p0n, p1n, other) {
+                                return false
+                            }
+                        },
+                    }
+                }
+            }
+            true
+        },
+    }
+}
+
 /// Unifies a pattern expression (var, wildcard, literal, array, object, or evaluatable expr)
-/// against a concrete `Value`. If `force_local` is true (e.g. `:=` or `some ... in`), bare
-/// identifiers bind as fresh locals rather than checking outer/package rules.
+/// against a concrete `Value`.
 priv fn unify_pattern_val(
     prog: Program,
     mod_idx: Option<u64>,
@@ -428,8 +1347,8 @@ priv fn unify_pattern_val(
                 out.push(move next)
                 return out
             }
-            if env.get(name) is .Some(bound) {
-                if value_cmp(bound, val) is .Equal {
+            if env.get_view(name) is .Some(bound) {
+                if value_eq(bound, val) {
                     let out: Vec<Env> = Vec.with_capacity(1u64)
                     out.push(env.clone())
                     return out
@@ -443,18 +1362,17 @@ priv fn unify_pattern_val(
                 out.push(move next)
                 return out
             }
-            // Otherwise evaluate var (e.g. rule/import/input) and compare
             let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, pat, env)?
             let out: Vec<Env> = Vec.new()
             for pair in move sols {
-                if value_cmp(pair.1, val) is .Equal {
+                if value_eq(pair.1, val) {
                     out.push(pair.0)
                 }
             }
             out
         },
         .Literal { value, .. } => {
-            if value_cmp(value, val) is .Equal {
+            if value_eq(value, val) {
                 let out: Vec<Env> = Vec.with_capacity(1u64)
                 out.push(env.clone())
                 out
@@ -493,7 +1411,7 @@ priv fn unify_pattern_val(
                         for ei in 0u64..envs.len() {
                             let ksols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, entries[i].0, envs[ei])?
                             for kpair in move ksols {
-                                if val.object_get(kpair.1) is .Some(target_v) {
+                                if val.object_get_view(kpair.1) is .Some(target_v) {
                                     let step: Vec<Env> = unify_pattern_val(prog, mod_idx, mut st, entries[i].1, target_v, kpair.0, force_local)?
                                     for s in move step { next_envs.push(move s) }
                                 }
@@ -511,7 +1429,7 @@ priv fn unify_pattern_val(
             let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, other, env)?
             let out: Vec<Env> = Vec.new()
             for pair in move sols {
-                if value_cmp(pair.1, val) is .Equal {
+                if value_eq(pair.1, val) {
                     out.push(pair.0)
                 }
             }
@@ -529,7 +1447,6 @@ priv fn unify_exprs(
     rhs: Expr,
     env: Env,
 ) -> Vec<Env> fails { RegoError } {
-    // Structural Array = Array (handles `[1, x] = [y, 2]`)
     match (lhs, rhs) {
         (.Array { items: li, .. }, .Array { items: ri, .. }) => {
             if li.len() != ri.len() { return Vec.new() }
@@ -555,11 +1472,10 @@ priv fn unify_exprs(
                 for ei in 0u64..envs.len() {
                     let lk_sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, le[i].0, envs[ei])?
                     for lk_pair in move lk_sols {
-                        // Find matching key in rhs entries
                         for j in 0u64..re.len() {
                             let rk_sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, re[j].0, lk_pair.0)?
                             for rk_pair in move rk_sols {
-                                if value_cmp(lk_pair.1, rk_pair.1) is .Equal {
+                                if value_eq(lk_pair.1, rk_pair.1) {
                                     let step: Vec<Env> = unify_exprs(prog, mod_idx, mut st, le[i].1, re[j].1, rk_pair.0)?
                                     for s in move step { next_envs.push(move s) }
                                 }
@@ -575,7 +1491,6 @@ priv fn unify_exprs(
         _ => {},
     }
 
-    // Wildcard cases
     if lhs is .Wildcard { .. } {
         let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, rhs, env)?
         let out: Vec<Env> = Vec.with_capacity(sols.len())
@@ -589,7 +1504,6 @@ priv fn unify_exprs(
         return out
     }
 
-    // Left has unbound pattern variables, right evaluates to values
     let lhs_unb: bool = expr_has_unbound(prog, mod_idx, env, lhs)
     let rhs_unb: bool = expr_has_unbound(prog, mod_idx, env, rhs)
 
@@ -612,22 +1526,1020 @@ priv fn unify_exprs(
         return out
     }
     if lhs_unb && rhs_unb {
-        // Both sides have unbound vars (e.g. `x = x`) — cannot ground an unbound var from another unbound var
         return Vec.new()
     }
 
-    // Both sides ground/evaluatable: evaluate both and compare
     let lsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, lhs, env)?
     let out: Vec<Env> = Vec.new()
     for lpair in move lsols {
         let rsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, rhs, lpair.0)?
         for rpair in move rsols {
-            if value_cmp(lpair.1, rpair.1) is .Equal {
+            if value_eq(lpair.1, rpair.1) {
                 out.push(rpair.0)
             }
         }
     }
     out
+}
+
+// --- Deterministic Single-Value Fast Evaluator ---
+
+priv fn eval_expr_single(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    expr: Expr,
+    env: Env,
+    p0n: str,
+    p0v: Value,
+    p1n: str,
+    p1v: Value,
+) -> Option<Value> fails { RegoError } {
+    state_enter(mut st)?
+    let res: Result<Option<Value>, RegoError> = try {
+        eval_expr_single_inner(prog, mod_idx, mut st, expr, env, p0n, p0v, p1n, p1v)?
+    }
+    state_leave(mut st)
+    match res {
+        .Ok(v) => move v,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn eval_expr_single_inner(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    expr: Expr,
+    env: Env,
+    p0n: str,
+    p0v: Value,
+    p1n: str,
+    p1v: Value,
+) -> Option<Value> fails { RegoError } {
+    match expr {
+        .Literal { value, .. } => {
+            if value.is_defined() { .Some(value.clone()) } else { .None }
+        },
+        .Wildcard { .. } => .None,
+        .Var { name, .. } => {
+            if name == "input" {
+                if st.with_stack.is_empty() {
+                    return if prog.input.is_defined() { .Some(prog.input.clone()) } else { .None }
+                }
+                let v: Value = effective_input(prog, st)
+                return if v.is_defined() { .Some(move v) } else { .None }
+            }
+            if name == "data" {
+                let empty: [str; 0] = []
+                let v: Value = materialize_data_node(prog, mut st, empty)?
+                return .Some(move v)
+            }
+            if pbinds_get_view(p0n, p0v, p1n, p1v, name) is .Some(pv) {
+                return .Some(pv.to_owned())
+            }
+            if env.get_view(name) is .Some(ev) {
+                return .Some(ev.to_owned())
+            }
+            if env.is_declared(name) {
+                return .None
+            }
+            if lookup_import(prog, mod_idx, name) is .Some(imp) {
+                if !imp.is_empty() && imp[0] == "data" {
+                    let v: Value = resolve_data_path(prog, mut st, imp.view_of()[1u64..imp.len()])?
+                    return if v.is_defined() { .Some(move v) } else { .None }
+                }
+                if !imp.is_empty() && imp[0] == "input" {
+                    if st.with_stack.is_empty() {
+                        if prog.input.is_undefined() { return .None }
+                        if lookup_base_data_str_view(prog.input, imp.view_of()[1u64..imp.len()]) is .Some(iv) {
+                            return .Some(iv.to_owned())
+                        }
+                        return .None
+                    }
+                    let cur: Value = effective_input(prog, st)
+                    for i in 1u64..imp.len() {
+                        if cur.object_get_str(imp[i]) is .Some(next) {
+                            cur = move next
+                        } else {
+                            return .None
+                        }
+                    }
+                    return if cur.is_defined() { .Some(move cur) } else { .None }
+                }
+            }
+            if mod_idx is .Some(mi) {
+                if mi < prog.index.mod_to_pkg.len() {
+                    let pid: u64 = prog.index.mod_to_pkg[mi]
+                    if lookup_rule_id_in_pkg_id(prog, pid, name) is .Some(rid) {
+                        let v: Value = eval_rule_by_id(prog, mut st, rid)?
+                        return if v.is_defined() { .Some(move v) } else { .None }
+                    }
+                    let full: Vec<str> = prog.index.pkgs[pid].parts.clone()
+                    full.push(name.clone())
+                    let v: Value = resolve_data_path(prog, mut st, full.view_of())?
+                    return if v.is_defined() { .Some(move v) } else { .None }
+                }
+            }
+            .None
+        },
+        .Ref { base, keys, .. } => {
+            // Fast zero-clone view resolution first!
+            if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, expr) is .Some(v) {
+                return if v.is_defined() { .Some(v.to_owned()) } else { .None }
+            }
+            // Fallback for un-memoized rules / imports / `with` overrides
+            let cur_env: Env = merge_env_with_pbinds(env, p0n, p0v, p1n, p1v)
+            let sols: Vec<(Env, Value)> = eval_ref_all(prog, mod_idx, mut st, base.view(), keys.view_of(), cur_env)?
+            if sols.is_empty() { .None } else { .Some(sols[0].1.clone()) }
+        },
+        .Binary { op, left, right, .. } => {
+            try_prime_rule_var(prog, mod_idx, mut st, env, p0n, p1n, left.view())?
+            try_prime_rule_var(prog, mod_idx, mut st, env, p0n, p1n, right.view())?
+            // Fast path: both operands resolve directly by view (zero clones!)
+            let fast_mode: u8 = {
+                let lv_opt: Option<view Value> = try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, left.view())
+                let rv_opt: Option<view Value> = try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, right.view())
+                match (lv_opt, rv_opt) {
+                    (.Some(lv), .Some(rv)) => {
+                        if lv.is_undefined() || rv.is_undefined() { return .None }
+                        let res: Value = eval_binary_op(op, lv, rv)
+                        return if res.is_defined() { .Some(move res) } else { .None }
+                    },
+                    (.Some(lv), .None) => {
+                        if lv.is_undefined() { return .None }
+                        1u8
+                    },
+                    (.None, .Some(rv)) => {
+                        if rv.is_undefined() { return .None }
+                        2u8
+                    },
+                    (.None, .None) => 0u8,
+                }
+            }
+            if fast_mode == 1u8 {
+                let r_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, right.view(), env, p0n, p0v, p1n, p1v)?
+                if r_opt is .Some(rv) {
+                    if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, left.view()) is .Some(lv) {
+                        if lv.is_undefined() { return .None }
+                        let res: Value = eval_binary_op(op, lv, rv)
+                        return if res.is_defined() { .Some(move res) } else { .None }
+                    }
+                    let l_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, left.view(), env, p0n, p0v, p1n, p1v)?
+                    if l_opt is .Some(lv) {
+                        let res: Value = eval_binary_op(op, lv, rv)
+                        return if res.is_defined() { .Some(move res) } else { .None }
+                    }
+                }
+                return .None
+            }
+            if fast_mode == 2u8 {
+                let l_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, left.view(), env, p0n, p0v, p1n, p1v)?
+                if l_opt is .Some(lv) {
+                    if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, right.view()) is .Some(rv) {
+                        if rv.is_undefined() { return .None }
+                        let res: Value = eval_binary_op(op, lv, rv)
+                        return if res.is_defined() { .Some(move res) } else { .None }
+                    }
+                    let r_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, right.view(), env, p0n, p0v, p1n, p1v)?
+                    if r_opt is .Some(rv) {
+                        let res: Value = eval_binary_op(op, lv, rv)
+                        return if res.is_defined() { .Some(move res) } else { .None }
+                    }
+                }
+                return .None
+            }
+            let l_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, left.view(), env, p0n, p0v, p1n, p1v)?
+            if l_opt is .Some(lv) {
+                let r_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, right.view(), env, p0n, p0v, p1n, p1v)?
+                if r_opt is .Some(rv) {
+                    let res: Value = eval_binary_op(op, lv, rv)
+                    return if res.is_defined() { .Some(move res) } else { .None }
+                }
+            }
+            .None
+        },
+        .In { key, val, coll, .. } => {
+            if key.is_none() {
+                if coll.view() is .Array { items, .. } {
+                    try_prime_rule_var(prog, mod_idx, mut st, env, p0n, p1n, val.view())?
+                    let arr_fast_res: u8 = {
+                        if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, val.view()) is .Some(vv) {
+                            if vv.is_undefined() {
+                                3u8
+                            } else {
+                                let matched: bool = false
+                                let all_resolved: bool = true
+                                let any_undef: bool = false
+                                for i in 0u64..items.len() {
+                                    if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, items[i]) is .Some(iv) {
+                                        if iv.is_undefined() {
+                                            any_undef = true
+                                            break
+                                        }
+                                        if value_eq(iv, vv) { matched = true }
+                                    } else {
+                                        all_resolved = false
+                                        break
+                                    }
+                                }
+                                if any_undef {
+                                    3u8
+                                } else if all_resolved {
+                                    if matched { 1u8 } else { 2u8 }
+                                } else {
+                                    0u8
+                                }
+                            }
+                        } else {
+                            0u8
+                        }
+                    }
+                    if arr_fast_res == 1u8 { return .Some(Value.Bool(true)) }
+                    if arr_fast_res == 2u8 { return .Some(Value.Bool(false)) }
+                    if arr_fast_res == 3u8 { return .None }
+                }
+                try_prime_rule_var(prog, mod_idx, mut st, env, p0n, p1n, val.view())?
+                try_prime_rule_var(prog, mod_idx, mut st, env, p0n, p1n, coll.view())?
+                let in_mode: u8 = {
+                    let vv_opt: Option<view Value> = try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, val.view())
+                    let cv_opt: Option<view Value> = try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, coll.view())
+                    match (vv_opt, cv_opt) {
+                        (.Some(vv), .Some(cv)) => {
+                            if vv.is_undefined() || cv.is_undefined() { return .None }
+                            return .Some(Value.Bool(check_v_in_coll(vv, cv)))
+                        },
+                        (.Some(vv), .None) => {
+                            if vv.is_undefined() { return .None }
+                            1u8
+                        },
+                        (.None, .Some(cv)) => {
+                            if cv.is_undefined() { return .None }
+                            2u8
+                        },
+                        (.None, .None) => 0u8,
+                    }
+                }
+                if in_mode == 1u8 {
+                    let c_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, coll.view(), env, p0n, p0v, p1n, p1v)?
+                    if c_opt is .Some(cv) {
+                        if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, val.view()) is .Some(vv) {
+                            if vv.is_undefined() { return .None }
+                            return .Some(Value.Bool(check_v_in_coll(vv, cv)))
+                        }
+                        let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, val.view(), env, p0n, p0v, p1n, p1v)?
+                        if v_opt is .Some(vv) {
+                            return .Some(Value.Bool(check_v_in_coll(vv, cv)))
+                        }
+                    }
+                    return .None
+                }
+                if in_mode == 2u8 {
+                    let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, val.view(), env, p0n, p0v, p1n, p1v)?
+                    if v_opt is .Some(vv) {
+                        if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, coll.view()) is .Some(cv) {
+                            if cv.is_undefined() { return .None }
+                            return .Some(Value.Bool(check_v_in_coll(vv, cv)))
+                        }
+                        let c_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, coll.view(), env, p0n, p0v, p1n, p1v)?
+                        if c_opt is .Some(cv) {
+                            return .Some(Value.Bool(check_v_in_coll(vv, cv)))
+                        }
+                    }
+                    return .None
+                }
+                let c_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, coll.view(), env, p0n, p0v, p1n, p1v)?
+                if c_opt is .Some(cv) {
+                    let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, val.view(), env, p0n, p0v, p1n, p1v)?
+                    if v_opt is .Some(vv) {
+                        return .Some(Value.Bool(check_v_in_coll(vv, cv)))
+                    }
+                }
+                return .None
+            }
+            let c_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, coll.view(), env, p0n, p0v, p1n, p1v)?
+            let .Some(cv) = c_opt else { return .None }
+            let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, val.view(), env, p0n, p0v, p1n, p1v)?
+            let .Some(vv) = v_opt else { return .None }
+            if key is .Some(kb) {
+                let k_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, kb.view(), env, p0n, p0v, p1n, p1v)?
+                let .Some(kv) = k_opt else { return .None }
+                .Some(Value.Bool(check_kv_in_coll(kv, vv, cv)))
+            } else {
+                .Some(Value.Bool(check_v_in_coll(vv, cv)))
+            }
+        },
+        .Call { path, args, .. } => {
+            if st.with_stack.is_empty() && path.len() == 1u64 {
+                let cname: view str = path[0][0..path[0].len()]
+                let is_user_or_imp: bool = if mod_idx is .Some(mi) {
+                    if mi < prog.index.mod_to_pkg.len() {
+                        let has_imp: bool = !prog.index.mod_imports[mi].is_empty() && prog.index.mod_imports[mi].get_view_str(cname).is_some()
+                        let pid: u64 = prog.index.mod_to_pkg[mi]
+                        let has_fn: bool = !prog.index.pkgs[pid].funcs.is_empty() && package_has_function_by_pid(prog, pid, cname, args.len())
+                        has_imp || has_fn
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                if !is_user_or_imp {
+                    if args.len() == 1u64 {
+                        try_prime_rule_var(prog, mod_idx, mut st, env, p0n, p1n, args[0])?
+                        let handled_1: bool = {
+                            if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, args[0]) is .Some(a0) {
+                                if a0.is_undefined() { return .None }
+                                if eval_builtin_1_fast(cname, a0) is .Some(rv) {
+                                    return if rv.is_defined() { .Some(move rv) } else { .None }
+                                }
+                                let av: Vec<Value> = Vec.with_capacity(1u64)
+                                av.push(a0.to_owned())
+                                let rv: Value = eval_builtin(cname, av.view_of())
+                                return if rv.is_defined() { .Some(move rv) } else { .None }
+                            }
+                            false
+                        }
+                        if !handled_1 {
+                            let a0_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, args[0], env, p0n, p0v, p1n, p1v)?
+                            let .Some(a0) = a0_opt else { return .None }
+                            if eval_builtin_1_fast(cname, a0) is .Some(rv) {
+                                return if rv.is_defined() { .Some(move rv) } else { .None }
+                            }
+                            let av: Vec<Value> = Vec.with_capacity(1u64)
+                            av.push(move a0)
+                            let rv: Value = eval_builtin(cname, av.view_of())
+                            return if rv.is_defined() { .Some(move rv) } else { .None }
+                        }
+                    } else if args.len() == 2u64 {
+                        try_prime_rule_var(prog, mod_idx, mut st, env, p0n, p1n, args[0])?
+                        try_prime_rule_var(prog, mod_idx, mut st, env, p0n, p1n, args[1])?
+                        let c2_mode: u8 = {
+                            let v0_opt: Option<view Value> = try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, args[0])
+                            let v1_opt: Option<view Value> = try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, args[1])
+                            match (v0_opt, v1_opt) {
+                                (.Some(a0), .Some(a1)) => {
+                                    if a0.is_undefined() || a1.is_undefined() { return .None }
+                                    if eval_builtin_2_fast(cname, a0, a1) is .Some(rv) {
+                                        return if rv.is_defined() { .Some(move rv) } else { .None }
+                                    }
+                                    0u8
+                                },
+                                (.Some(a0), .None) => {
+                                    if a0.is_undefined() { return .None }
+                                    1u8
+                                },
+                                (.None, .Some(a1)) => {
+                                    if a1.is_undefined() { return .None }
+                                    2u8
+                                },
+                                (.None, .None) => 0u8,
+                            }
+                        }
+                        if c2_mode == 1u8 {
+                            let a1_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, args[1], env, p0n, p0v, p1n, p1v)?
+                            let .Some(a1) = a1_opt else { return .None }
+                            if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, args[0]) is .Some(a0) {
+                                if a0.is_undefined() { return .None }
+                                if eval_builtin_2_fast(cname, a0, a1) is .Some(rv) {
+                                    return if rv.is_defined() { .Some(move rv) } else { .None }
+                                }
+                                let av: Vec<Value> = Vec.with_capacity(2u64)
+                                av.push(a0.to_owned())
+                                av.push(move a1)
+                                let rv: Value = eval_builtin(cname, av.view_of())
+                                return if rv.is_defined() { .Some(move rv) } else { .None }
+                            }
+                        } else if c2_mode == 2u8 {
+                            let a0_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, args[0], env, p0n, p0v, p1n, p1v)?
+                            let .Some(a0) = a0_opt else { return .None }
+                            if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, args[1]) is .Some(a1) {
+                                if a1.is_undefined() { return .None }
+                                if eval_builtin_2_fast(cname, a0, a1) is .Some(rv) {
+                                    return if rv.is_defined() { .Some(move rv) } else { .None }
+                                }
+                                let av: Vec<Value> = Vec.with_capacity(2u64)
+                                av.push(move a0)
+                                av.push(a1.to_owned())
+                                let rv: Value = eval_builtin(cname, av.view_of())
+                                return if rv.is_defined() { .Some(move rv) } else { .None }
+                            }
+                        }
+                    }
+                }
+            }
+            let arg_vals: Vec<Value> = Vec.with_capacity(args.len())
+            for i in 0u64..args.len() {
+                let a_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, args[i], env, p0n, p0v, p1n, p1v)?
+                let .Some(av) = a_opt else { return .None }
+                arg_vals.push(move av)
+            }
+            let rv: Value = dispatch_call_values(prog, mod_idx, mut st, path.view_of(), arg_vals.view_of())?
+            if rv.is_defined() { .Some(move rv) } else { .None }
+        },
+        .Not { inner, .. } => {
+            if expr_is_deterministic(prog, mod_idx, env, p0n, p1n, inner.view()) {
+                try_prime_rule_var(prog, mod_idx, mut st, env, p0n, p1n, inner.view())?
+                let view_truth: u8 = {
+                    if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, inner.view()) is .Some(v) {
+                        if !v.is_truthy() { 1u8 } else { 2u8 }
+                    } else {
+                        0u8
+                    }
+                }
+                if view_truth == 1u8 { return .Some(Value.Bool(true)) }
+                if view_truth == 2u8 { return .None }
+                let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, inner.view(), env, p0n, p0v, p1n, p1v)?
+                let truthy: bool = match v_opt {
+                    .Some(v) => v.is_truthy(),
+                    .None => false,
+                }
+                return if !truthy { .Some(Value.Bool(true)) } else { .None }
+            }
+            let cur_env: Env = merge_env_with_pbinds(env, p0n, p0v, p1n, p1v)
+            let sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, inner.view(), cur_env)?
+            let any_truthy: bool = for i in 0u64..sols.len() {
+                if sols[i].1.is_truthy() { break true }
+            } else {
+                false
+            }
+            if !any_truthy { .Some(Value.Bool(true)) } else { .None }
+        },
+        .UnaryMinus { inner, .. } => {
+            let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, inner.view(), env, p0n, p0v, p1n, p1v)?
+            let .Some(v) = v_opt else { return .None }
+            let nv: Value = eval_unary_minus(v)
+            if nv.is_defined() { .Some(move nv) } else { .None }
+        },
+        .Array { items, .. } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, items[i], env, p0n, p0v, p1n, p1v)?
+                let .Some(v) = v_opt else { return .None }
+                out.push(move v)
+            }
+            .Some(Value.Array(move out))
+        },
+        .Set { items, .. } => {
+            let out: Vec<Value> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, items[i], env, p0n, p0v, p1n, p1v)?
+                let .Some(v) = v_opt else { return .None }
+                out.push(move v)
+            }
+            .Some(Value.make_set(move out))
+        },
+        .Object { entries, .. } => {
+            let out: Vec<(Value, Value)> = Vec.with_capacity(entries.len())
+            for i in 0u64..entries.len() {
+                let k_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, entries[i].0, env, p0n, p0v, p1n, p1v)?
+                let .Some(kv) = k_opt else { return .None }
+                let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, entries[i].1, env, p0n, p0v, p1n, p1v)?
+                let .Some(vv) = v_opt else { return .None }
+                out.push((move kv, move vv))
+            }
+            .Some(Value.make_object(move out))
+        },
+        .ArrayComp { term, body, .. } => {
+            let sink: DfsSink = DfsSink.new()
+            let child_env: Env = if env.bindings.is_empty() && env.declared.is_empty() { Env.new() } else { env.clone() }
+            dfs_run_stmts(
+                prog, mod_idx, mut st, body.view_of(), 0u64,
+                mut child_env, p0n, p0v, p1n, p1v,
+                DFS_COLLECT_TERMS, .Some(term.view()), .None, "", mut sink,
+            )?
+            .Some(Value.Array(move sink.items))
+        },
+        .SetComp { term, body, .. } => {
+            let sink: DfsSink = DfsSink.new()
+            let child_env: Env = if env.bindings.is_empty() && env.declared.is_empty() { Env.new() } else { env.clone() }
+            dfs_run_stmts(
+                prog, mod_idx, mut st, body.view_of(), 0u64,
+                mut child_env, p0n, p0v, p1n, p1v,
+                DFS_COLLECT_TERMS, .Some(term.view()), .None, "", mut sink,
+            )?
+            .Some(Value.make_set(move sink.items))
+        },
+        .ObjectComp { key, val, body, .. } => {
+            let sink: DfsSink = DfsSink.new()
+            let child_env: Env = if env.bindings.is_empty() && env.declared.is_empty() { Env.new() } else { env.clone() }
+            dfs_run_stmts(
+                prog, mod_idx, mut st, body.view_of(), 0u64,
+                mut child_env, p0n, p0v, p1n, p1v,
+                DFS_COLLECT_OBJ, .Some(key.view()), .Some(val.view()), "object comprehension", mut sink,
+            )?
+            .Some(move sink.obj)
+        },
+        .Assign { .. } | .Unify { .. } => .None,
+    }
+}
+
+// --- Depth-First In-Place Environment Backtracking Engine ---
+
+priv const DFS_FIRST_TRUE: u8 = 0u8
+priv const DFS_COMPLETE_VAL: u8 = 1u8
+priv const DFS_COLLECT_TERMS: u8 = 2u8
+priv const DFS_COLLECT_OBJ: u8 = 3u8
+priv const DFS_COLLECT_ENVS: u8 = 4u8
+
+priv struct DfsSink {
+    priv matched: bool,
+    priv result: Value,
+    priv items: Vec<Value>,
+    priv obj: Value,
+    priv envs: Vec<Env>,
+}
+
+priv fn DfsSink.new() -> DfsSink {
+    DfsSink {
+        matched: false,
+        result: Value.Undefined,
+        items: Vec.new(),
+        obj: Value.empty_object(),
+        envs: Vec.new(),
+    }
+}
+
+priv fn opt_expr_view(e: Option<Expr>) -> Option<view Expr> from { e } {
+    match e {
+        .Some(x) => .Some(x),
+        .None => .None,
+    }
+}
+
+/// Evaluates `stmts[stmt_idx..]` depth-first using in-place `env` and 2 zero-alloc stack-borne
+/// `prog` view bindings (`p0n/p0v`, `p1n/p1v`).
+priv fn dfs_run_stmts(
+    prog: Program,
+    mod_idx: Option<u64>,
+    mut st: EvalState,
+    stmts: [Stmt],
+    stmt_idx: u64,
+    mut env: Env,
+    p0n: str,
+    p0v: Value,
+    p1n: str,
+    p1v: Value,
+    mode: u8,
+    head_expr: Option<view Expr>,
+    val_expr: Option<view Expr>,
+    rule_label: str,
+    mut sink: DfsSink,
+) fails { RegoError } {
+    if stmt_idx >= stmts.len {
+        if mode == DFS_FIRST_TRUE {
+            sink.matched = true
+            return
+        }
+        if mode == DFS_COMPLETE_VAL {
+            match head_expr {
+                .Some(he) => {
+                    if expr_is_deterministic(prog, mod_idx, env, p0n, p1n, he) {
+                        let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, he, env, p0n, p0v, p1n, p1v)?
+                        if v_opt is .Some(v) {
+                            if sink.result.is_undefined() {
+                                sink.result = move v
+                            } else if !value_eq(sink.result, v) {
+                                fail RegoError.conflict(rule_label)
+                            }
+                        }
+                    } else {
+                        let cur_env: Env = merge_env_with_pbinds(env, p0n, p0v, p1n, p1v)
+                        let vsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, he, cur_env)?
+                        for vpair in move vsols {
+                            if sink.result.is_undefined() {
+                                sink.result = vpair.1
+                            } else if !value_eq(sink.result, vpair.1) {
+                                fail RegoError.conflict(rule_label)
+                            }
+                        }
+                    }
+                },
+                .None => {
+                    if sink.result.is_undefined() {
+                        sink.result = Value.Bool(true)
+                    } else if !value_eq(sink.result, Value.Bool(true)) {
+                        fail RegoError.conflict(rule_label)
+                    }
+                },
+            }
+            return
+        }
+        if mode == DFS_COLLECT_TERMS {
+            if head_expr is .Some(te) {
+                if expr_is_deterministic(prog, mod_idx, env, p0n, p1n, te) {
+                    let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, te, env, p0n, p0v, p1n, p1v)?
+                    if v_opt is .Some(v) {
+                        sink.items.push(move v)
+                    }
+                } else {
+                    let cur_env: Env = merge_env_with_pbinds(env, p0n, p0v, p1n, p1v)
+                    let tsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, te, cur_env)?
+                    for tpair in move tsols {
+                        sink.items.push(tpair.1)
+                    }
+                }
+            }
+            return
+        }
+        if mode == DFS_COLLECT_OBJ {
+            if head_expr is .Some(ke) {
+                if val_expr is .Some(ve) {
+                    if expr_is_deterministic(prog, mod_idx, env, p0n, p1n, ke)
+                        && expr_is_deterministic(prog, mod_idx, env, p0n, p1n, ve)
+                    {
+                        let k_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, ke, env, p0n, p0v, p1n, p1v)?
+                        if k_opt is .Some(kv) {
+                            let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, ve, env, p0n, p0v, p1n, p1v)?
+                            if v_opt is .Some(vv) {
+                                if sink.obj.object_get_view(kv) is .Some(existing) {
+                                    if !value_eq(existing, vv) {
+                                        fail RegoError.conflict(rule_label)
+                                    }
+                                } else {
+                                    sink.obj.object_insert(move kv, move vv)
+                                }
+                            }
+                        }
+                    } else {
+                        let cur_env: Env = merge_env_with_pbinds(env, p0n, p0v, p1n, p1v)
+                        let ksols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, ke, cur_env)?
+                        for kpair in move ksols {
+                            let vsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, ve, kpair.0)?
+                            for vpair in move vsols {
+                                if sink.obj.object_get_view(kpair.1) is .Some(existing) {
+                                    if !value_eq(existing, vpair.1) {
+                                        fail RegoError.conflict(rule_label)
+                                    }
+                                } else {
+                                    sink.obj.object_insert(kpair.1.clone(), vpair.1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+        // DFS_COLLECT_ENVS
+        sink.envs.push(merge_env_with_pbinds(env, p0n, p0v, p1n, p1v))
+        return
+    }
+
+    match stmts[stmt_idx] {
+        .SomeIn { key, val, coll, with_mods, .. } => {
+            if with_mods.is_empty() && key.is_none() {
+                if val is .Var { name, .. } {
+                    let is_fresh: bool = name == "_" || (!env.has_binding(name) && !pbinds_has(p0n, p1n, name))
+                    if is_fresh && expr_is_deterministic(prog, mod_idx, env, p0n, p1n, coll) {
+                        // Fast Path 1: Collection lives directly in `prog.base_data` or `prog.input` -> ZERO CLONE!
+                        if resolve_prog_path(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, coll) is .Some(pp) {
+                            if pp.root == 0u8 { return }
+                            if prog_at_path(prog, pp) is .Some(coll_v) {
+                                if coll_v.is_undefined() { return }
+                                let slot: u8 = if name == "_" {
+                                    0u8
+                                } else if p0n.is_empty() {
+                                    1u8
+                                } else if p1n.is_empty() {
+                                    2u8
+                                } else {
+                                    3u8
+                                }
+                                let sb: u64 = env.bindings.len()
+                                match coll_v {
+                                    .Array(xs) => {
+                                        for i in 0u64..xs.len() {
+                                            if slot == 0u8 {
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, p0n, p0v, p1n, p1v,
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                            } else if slot == 1u8 {
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, name, xs[i], p1n, p1v,
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                            } else if slot == 2u8 {
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, p0n, p0v, name, xs[i],
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                            } else {
+                                                env.bindings.push((name.clone(), xs[i].clone()))
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, p0n, p0v, p1n, p1v,
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                                env.bindings.truncate(sb)
+                                            }
+                                            if mode == DFS_FIRST_TRUE && sink.matched { return }
+                                        }
+                                    },
+                                    .Set(xs) => {
+                                        for i in 0u64..xs.len() {
+                                            if slot == 0u8 {
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, p0n, p0v, p1n, p1v,
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                            } else if slot == 1u8 {
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, name, xs[i], p1n, p1v,
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                            } else if slot == 2u8 {
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, p0n, p0v, name, xs[i],
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                            } else {
+                                                env.bindings.push((name.clone(), xs[i].clone()))
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, p0n, p0v, p1n, p1v,
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                                env.bindings.truncate(sb)
+                                            }
+                                            if mode == DFS_FIRST_TRUE && sink.matched { return }
+                                        }
+                                    },
+                                    .Object(entries) => {
+                                        for i in 0u64..entries.len() {
+                                            if slot == 0u8 {
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, p0n, p0v, p1n, p1v,
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                            } else if slot == 1u8 {
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, name, entries[i].1, p1n, p1v,
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                            } else if slot == 2u8 {
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, p0n, p0v, name, entries[i].1,
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                            } else {
+                                                env.bindings.push((name.clone(), entries[i].1.clone()))
+                                                dfs_run_stmts(
+                                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                    mut env, p0n, p0v, p1n, p1v,
+                                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                                )?
+                                                env.bindings.truncate(sb)
+                                            }
+                                            if mode == DFS_FIRST_TRUE && sink.matched { return }
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            }
+                            return
+                        }
+
+                        // Fast Path 2: `coll` is a same-package memoized rule (e.g. `some role in user_roles`)
+                        if st.with_stack.is_empty() {
+                            if coll is .Var { name: cname, .. } {
+                                if !pbinds_has(p0n, p1n, cname) && !env.has_binding(cname) && !env.is_declared(cname) {
+                                    if mod_idx is .Some(mi) {
+                                        if mi < prog.index.mod_to_pkg.len() && !mod_has_import(prog, mod_idx, cname) {
+                                            let pid: u64 = prog.index.mod_to_pkg[mi]
+                                            if lookup_rule_id_in_pkg_id(prog, pid, cname) is .Some(rid) {
+                                                ensure_rule_memoized(prog, mut st, rid)?
+                                                let clen: u64 = memo_coll_len(st, rid)
+                                                let sb: u64 = env.bindings.len()
+                                                for i in 0u64..clen {
+                                                    if name != "_" {
+                                                        let ev: Value = memo_coll_elem_cloned(st, rid, i)
+                                                        env.bindings.push((name.clone(), move ev))
+                                                    }
+                                                    dfs_run_stmts(
+                                                        prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                                        mut env, p0n, p0v, p1n, p1v,
+                                                        mode, head_expr, val_expr, rule_label, mut sink,
+                                                    )?
+                                                    env.bindings.truncate(sb)
+                                                    if mode == DFS_FIRST_TRUE && sink.matched { return }
+                                                }
+                                                return
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Fast Path 3: Evaluate deterministic `coll` once, iterate directly without `coll_to_kv_pairs`
+                        let c_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, coll, env, p0n, p0v, p1n, p1v)?
+                        if c_opt is .Some(cv) {
+                            let sb: u64 = env.bindings.len()
+                            match move cv {
+                                .Array(xs) => {
+                                    for elem in move xs {
+                                        if name != "_" {
+                                            env.bindings.push((name.clone(), move elem))
+                                        }
+                                        dfs_run_stmts(
+                                            prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                            mut env, p0n, p0v, p1n, p1v,
+                                            mode, head_expr, val_expr, rule_label, mut sink,
+                                        )?
+                                        env.bindings.truncate(sb)
+                                        if mode == DFS_FIRST_TRUE && sink.matched { return }
+                                    }
+                                },
+                                .Set(xs) => {
+                                    for elem in move xs {
+                                        if name != "_" {
+                                            env.bindings.push((name.clone(), move elem))
+                                        }
+                                        dfs_run_stmts(
+                                            prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                            mut env, p0n, p0v, p1n, p1v,
+                                            mode, head_expr, val_expr, rule_label, mut sink,
+                                        )?
+                                        env.bindings.truncate(sb)
+                                        if mode == DFS_FIRST_TRUE && sink.matched { return }
+                                    }
+                                },
+                                .Object(entries) => {
+                                    for pair in move entries {
+                                        if name != "_" {
+                                            env.bindings.push((name.clone(), pair.1))
+                                        }
+                                        dfs_run_stmts(
+                                            prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                            mut env, p0n, p0v, p1n, p1v,
+                                            mode, head_expr, val_expr, rule_label, mut sink,
+                                        )?
+                                        env.bindings.truncate(sb)
+                                        if mode == DFS_FIRST_TRUE && sink.matched { return }
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        return
+                    }
+                }
+            }
+        },
+        .Expr { expr, with_mods, .. } => {
+            if with_mods.is_empty() {
+                // Fast Path A: Local assignment `x := rhs` (e.g. `user := data.users[input.user]`)
+                if expr is .Assign { left, right, .. } {
+                    if left.view() is .Var { name, .. } {
+                        let is_fresh: bool = name == "_" || (!env.has_binding(name) && !pbinds_has(p0n, p1n, name))
+                        if is_fresh && expr_is_deterministic(prog, mod_idx, env, p0n, p1n, right.view()) {
+                            if resolve_prog_path(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, right.view()) is .Some(pp) {
+                                if pp.root == 0u8 { return }
+                                if prog_at_path(prog, pp) is .Some(rv) {
+                                    if rv.is_undefined() { return }
+                                    if name == "_" {
+                                        dfs_run_stmts(
+                                            prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                            mut env, p0n, p0v, p1n, p1v,
+                                            mode, head_expr, val_expr, rule_label, mut sink,
+                                        )?
+                                    } else if p0n.is_empty() {
+                                        let var_name: str = name.clone()
+                                        dfs_run_stmts(
+                                            prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                            mut env, var_name, rv, p1n, p1v,
+                                            mode, head_expr, val_expr, rule_label, mut sink,
+                                        )?
+                                    } else if p1n.is_empty() {
+                                        let var_name: str = name.clone()
+                                        dfs_run_stmts(
+                                            prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                            mut env, p0n, p0v, var_name, rv,
+                                            mode, head_expr, val_expr, rule_label, mut sink,
+                                        )?
+                                    } else {
+                                        let sb: u64 = env.bindings.len()
+                                        env.bindings.push((name.clone(), rv.to_owned()))
+                                        dfs_run_stmts(
+                                            prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                            mut env, p0n, p0v, p1n, p1v,
+                                            mode, head_expr, val_expr, rule_label, mut sink,
+                                        )?
+                                        env.bindings.truncate(sb)
+                                    }
+                                }
+                                return
+                            }
+                            let r_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, right.view(), env, p0n, p0v, p1n, p1v)?
+                            if r_opt is .Some(rv) {
+                                let sb: u64 = env.bindings.len()
+                                if name != "_" {
+                                    env.bindings.push((name.clone(), move rv))
+                                }
+                                dfs_run_stmts(
+                                    prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                    mut env, p0n, p0v, p1n, p1v,
+                                    mode, head_expr, val_expr, rule_label, mut sink,
+                                )?
+                                env.bindings.truncate(sb)
+                            }
+                            return
+                        }
+                    }
+                }
+                // Fast Path B: Any deterministic guard expression (e.g. `perm.action == norm_action`, `startswith(...)`, `tenant_ok`, `not sensitive_path`)
+                if expr_is_deterministic(prog, mod_idx, env, p0n, p1n, expr) {
+                    try_prime_rule_var(prog, mod_idx, mut st, env, p0n, p1n, expr)?
+                    let guard_state: u8 = {
+                        if try_resolve_any_view(prog, mod_idx, st, env, p0n, p0v, p1n, p1v, expr) is .Some(v) {
+                            if v.is_truthy() { 1u8 } else { 2u8 }
+                        } else {
+                            0u8
+                        }
+                    }
+                    if guard_state == 1u8 {
+                        dfs_run_stmts(
+                            prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                            mut env, p0n, p0v, p1n, p1v,
+                            mode, head_expr, val_expr, rule_label, mut sink,
+                        )?
+                        return
+                    }
+                    if guard_state == 2u8 {
+                        return
+                    }
+                    let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, expr, env, p0n, p0v, p1n, p1v)?
+                    if v_opt is .Some(v) {
+                        if v.is_truthy() {
+                            dfs_run_stmts(
+                                prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                                mut env, p0n, p0v, p1n, p1v,
+                                mode, head_expr, val_expr, rule_label, mut sink,
+                            )?
+                        }
+                    }
+                    return
+                }
+            }
+        },
+        .SomeDecl { vars, .. } => {
+            let sd: u64 = env.declared.len()
+            for i in 0u64..vars.len() {
+                env.declare(vars[i])
+            }
+            dfs_run_stmts(
+                prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+                mut env, p0n, p0v, p1n, p1v,
+                mode, head_expr, val_expr, rule_label, mut sink,
+            )?
+            env.declared.truncate(sd)
+            return
+        },
+        _ => {},
+    }
+
+    // General fallback for branching statements, `with`, `every`, destructuring `some ... in`, `=`, etc.
+    let cur_env: Env = merge_env_with_pbinds(env, p0n, p0v, p1n, p1v)
+    let step: Vec<(Env, Value)> = eval_stmt_all(prog, mod_idx, mut st, stmts[stmt_idx], cur_env, false)?
+    for pair in move step {
+        let next_env: Env = pair.0
+        dfs_run_stmts(
+            prog, mod_idx, mut st, stmts, stmt_idx + 1u64,
+            mut next_env, "", prog.undef_val, "", prog.undef_val,
+            mode, head_expr, val_expr, rule_label, mut sink,
+        )?
+        if mode == DFS_FIRST_TRUE && sink.matched { return }
+    }
+}
+
+priv fn memo_coll_len(st: EvalState, rid: u64) -> u64 {
+    if rid >= st.memo_slots.len() { return 0u64 }
+    match st.memo_slots[rid] {
+        .Ready(.Array(xs)) => xs.len(),
+        .Ready(.Set(xs)) => xs.len(),
+        .Ready(.Object(es)) => es.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn memo_coll_elem_cloned(st: EvalState, rid: u64, idx: u64) -> Value {
+    match st.memo_slots[rid] {
+        .Ready(.Array(xs)) => xs[idx].clone(),
+        .Ready(.Set(xs)) => xs[idx].clone(),
+        .Ready(.Object(es)) => es[idx].1.clone(),
+        _ => Value.Undefined,
+    }
 }
 
 // --- Rule, Package & Function Evaluation ---
@@ -641,27 +2553,15 @@ priv fn eval_else_chain(
     init_env: Env,
     rule_label: str,
 ) -> Value fails { RegoError } {
-    let envs: Vec<Env> = eval_stmts(prog, .Some(mod_idx), mut st, chain.body.view_of(), init_env)?
-    let result: Value = Value.Undefined
-    for i in 0u64..envs.len() {
-        let vals: Vec<(Env, Value)> = match chain.value {
-            .Some(ve) => eval_expr_all(prog, .Some(mod_idx), mut st, ve, envs[i])?,
-            .None => {
-                let single: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-                single.push((envs[i].clone(), Value.Bool(true)))
-                single
-            },
-        }
-        for vpair in move vals {
-            if result.is_undefined() {
-                result = vpair.1
-            } else if !(value_cmp(result, vpair.1) is .Equal) {
-                fail RegoError.conflict(rule_label)
-            }
-        }
-    }
-    if result.is_defined() {
-        return result
+    let sink: DfsSink = DfsSink.new()
+    let work_env: Env = init_env.clone()
+    dfs_run_stmts(
+        prog, .Some(mod_idx), mut st, chain.body.view_of(), 0u64,
+        mut work_env, "", prog.undef_val, "", prog.undef_val,
+        DFS_COMPLETE_VAL, opt_expr_view(chain.value), .None, rule_label, mut sink,
+    )?
+    if sink.result.is_defined() {
+        return sink.result
     }
     if chain.next is .Some(nxt) {
         return eval_else_chain(prog, mod_idx, mut st, nxt.view(), init_env, rule_label)?
@@ -680,8 +2580,8 @@ priv fn insert_ref_tail(
         return
     }
     if tail_vals.len == 1u64 {
-        if obj.object_get(tail_vals[0]) is .Some(existing) {
-            if !(value_cmp(existing, leaf) is .Equal) {
+        if obj.object_get_view(tail_vals[0]) is .Some(existing) {
+            if !value_eq(existing, leaf) {
                 fail RegoError.conflict(rule_label)
             }
             return
@@ -755,200 +2655,224 @@ priv fn eval_ref_tail_keys(
     cur
 }
 
-/// Evaluates a single rule named `rule_name` in package `pkg` (with memoization & cycle detection).
-priv fn eval_rule_in_pkg(
+/// Ensures rule `rule_id` is evaluated and stored in `st.memo_slots[rule_id]` (zero-clone on hit!).
+priv fn ensure_rule_memoized(
     prog: Program,
     mut st: EvalState,
-    pkg: [str],
-    rule_name: str,
+    rule_id: u64,
+) fails { RegoError } {
+    ensure_memo_slots(mut st, prog.index.rule_groups.len())
+    match st.memo_slots[rule_id] {
+        .Ready(_) => return,
+        .Active => fail RegoError.recursion(prog.index.rule_groups[rule_id].full_key),
+        .Empty => {},
+    }
+    state_enter(mut st)?
+    st.memo_slots[rule_id] = MemoSlot.Active
+    let eval_res: Result<Value, RegoError> = try {
+        eval_rule_group_body(prog, mut st, rule_id)?
+    }
+    state_leave(mut st)
+    match eval_res {
+        .Ok(v) => {
+            st.memo_slots[rule_id] = MemoSlot.Ready(move v)
+        },
+        .Err(e) => {
+            st.memo_slots[rule_id] = MemoSlot.Empty
+            fail e
+        },
+    }
+}
+
+/// Evaluates a rule identified by its dense `rule_id` (handles memoization, recursion, and `with`).
+priv fn eval_rule_by_id(
+    prog: Program,
+    mut st: EvalState,
+    rule_id: u64,
 ) -> Value fails { RegoError } {
-    // Check `with data.<pkg>.<rule_name>` override FIRST!
-    let full_segs: Vec<str> = Vec.with_capacity(pkg.len + 1u64)
-    for i in 0u64..pkg.len { full_segs.push(pkg[i].clone()) }
-    full_segs.push(rule_name.clone())
+    if st.with_stack.is_empty() {
+        ensure_rule_memoized(prog, mut st, rule_id)?
+        return match st.memo_slots[rule_id] {
+            .Ready(v) => v.clone(),
+            _ => Value.Undefined,
+        }
+    }
+
+    // Active `with` overrides: check `with data.<pkg>.<rule_name>` first, skip memoization
+    let rg_pkg: [str] = prog.index.rule_groups[rule_id].pkg_path.view_of()
+    let full_segs: Vec<str> = Vec.with_capacity(rg_pkg.len + 1u64)
+    for i in 0u64..rg_pkg.len { full_segs.push(rg_pkg[i].clone()) }
+    full_segs.push(prog.index.rule_groups[rule_id].name.clone())
     if lookup_data_with_override(st, full_segs.view_of()) is .Some(ov) {
         return ov
     }
 
-    let pkg_str: str = join_pkg_path(pkg)
-    let full_key: str = if pkg_str.is_empty() {
-        "data.${rule_name}"
-    } else {
-        "data.${pkg_str}.${rule_name}"
-    }
-
-    // Memoization cache (active only when `with_stack` is empty to prevent `with` state leakage!)
-    let use_memo: bool = st.with_stack.is_empty()
-    if use_memo {
-        if st.memo.lookup(full_key) is .Some(cached) {
-            return cached
-        }
-    }
-
-    // Recursion detection
-    for i in 0u64..st.active_rules.len() {
-        if st.active_rules[i] == full_key {
-            fail RegoError.recursion(full_key)
+    for i in 0u64..st.active_with_rules.len() {
+        if st.active_with_rules[i] == rule_id {
+            fail RegoError.recursion(prog.index.rule_groups[rule_id].full_key)
         }
     }
     state_enter(mut st)?
-    st.active_rules.push(full_key.clone())
-
+    st.active_with_rules.push(rule_id)
     let eval_res: Result<Value, RegoError> = try {
-        eval_rule_in_pkg_body(prog, mut st, pkg, rule_name, full_key)?
+        eval_rule_group_body(prog, mut st, rule_id)?
     }
-
-    let _ = st.active_rules.pop() ?? ""
+    let _ = st.active_with_rules.pop() ?? 0u64
     state_leave(mut st)
 
     let val: Value = match eval_res {
         .Ok(v) => move v,
         .Err(e) => fail e,
     }
-
-    let final_val: Value = apply_deeper_data_overrides(st, full_segs.view_of(), move val)
-    if use_memo {
-        st.memo.insert(move full_key, final_val.clone())
-    }
-    final_val
+    apply_deeper_data_overrides(st, full_segs.view_of(), move val)
 }
 
-priv fn eval_rule_in_pkg_body(
+/// Evaluates a single rule named `rule_name` in package `pkg`.
+priv fn eval_rule_in_pkg(
     prog: Program,
     mut st: EvalState,
     pkg: [str],
     rule_name: str,
-    full_key: str,
 ) -> Value fails { RegoError } {
-    // Classify all rules matching `rule_name` in `pkg`
-    let has_complete: bool = false
-    let has_partial_set: bool = false
-    let has_partial_obj: bool = false
-    let has_ref_head: bool = false
-    let has_default: bool = false
+    if lookup_rule_id(prog, pkg, rule_name) is .Some(rid) {
+        return eval_rule_by_id(prog, mut st, rid)?
+    }
+    Value.Undefined
+}
 
-    for mi in 0u64..prog.modules.len() {
-        if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-        for ri in 0u64..prog.modules[mi].rules.len() {
-            match prog.modules[mi].rules[ri] {
-                .Default { path, .. } => {
-                    if !path.is_empty() && path[0] == rule_name {
-                        has_default = true
-                        if path.len() > 1u64 { has_ref_head = true }
-                    }
-                },
-                .Complete { name, ref_tail, .. } => {
-                    if name == rule_name {
-                        has_complete = true
-                        if !ref_tail.is_empty() { has_ref_head = true }
-                    }
-                },
-                .PartialSet { name, ref_tail, .. } => {
-                    if name == rule_name {
-                        has_partial_set = true
-                        if !ref_tail.is_empty() { has_ref_head = true }
-                    }
-                },
-                .PartialObject { name, ref_tail, .. } => {
-                    if name == rule_name {
-                        has_partial_obj = true
-                        if !ref_tail.is_empty() { has_ref_head = true }
-                    }
-                },
-                .Function { .. } => {},
-            }
+priv fn eval_rule_group_body(
+    prog: Program,
+    mut st: EvalState,
+    rule_id: u64,
+) -> Value fails { RegoError } {
+    if st.with_stack.is_empty() && rule_id < prog.fast.rules.len() {
+        let fr: FastRule = prog.fast.rules[rule_id]
+        if fr.kind != FR_NONE {
+            return eval_fast_rule(prog, mut st, rule_id, fr)?
         }
     }
+    let rg: view RuleGroup = prog.index.rule_groups[rule_id]
 
-    // Case 1: Ref-head rules (`a.b.c := v`, `a.b contains x`, `a.b[k] := v`)
-    if has_ref_head {
-        let obj: Value = Value.empty_object()
-        for mi in 0u64..prog.modules.len() {
-            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-            for ri in 0u64..prog.modules[mi].rules.len() {
-                match prog.modules[mi].rules[ri] {
-                    .Complete { name, ref_tail, value, body, else_branch, .. } => {
-                        if name != rule_name || ref_tail.is_empty() { continue }
-                        let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
-                        let produced: bool = false
-                        for ei in 0u64..envs.len() {
-                            let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), envs[ei])?
-                            for tpair in move tail_sols {
-                                let vsols: Vec<(Env, Value)> = match value {
-                                    .Some(ve) => eval_expr_all(prog, .Some(mi), mut st, ve, tpair.0)?,
-                                    .None => {
-                                        let s: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-                                        s.push((tpair.0.clone(), Value.Bool(true)))
-                                        s
-                                    },
-                                }
-                                for vpair in move vsols {
-                                    produced = true
-                                    insert_ref_tail(mut obj, tpair.1.view_of(), vpair.1, full_key)?
-                                }
-                            }
-                        }
-                        if !produced {
-                            if else_branch is .Some(eb) {
-                                let ev: Value = eval_else_chain(prog, mi, mut st, eb.view(), Env.new(), full_key)?
-                                if ev.is_defined() {
-                                    let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), Env.new())?
-                                    for tpair in move tail_sols {
-                                        insert_ref_tail(mut obj, tpair.1.view_of(), ev.clone(), full_key)?
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    .PartialSet { name, ref_tail, key, body, .. } => {
-                        if name != rule_name || ref_tail.is_empty() { continue }
-                        let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
-                        for ei in 0u64..envs.len() {
-                            let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), envs[ei])?
-                            for tpair in move tail_sols {
-                                let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, key, tpair.0)?
-                                for kpair in move ksols {
-                                    insert_ref_tail_set(mut obj, tpair.1.view_of(), kpair.1, full_key)?
-                                }
-                            }
-                        }
-                    },
-                    .PartialObject { name, ref_tail, key, value, body, .. } => {
-                        if name != rule_name || ref_tail.is_empty() { continue }
-                        let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
-                        for ei in 0u64..envs.len() {
-                            let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), envs[ei])?
-                            for tpair in move tail_sols {
-                                let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, key, tpair.0)?
-                                for kpair in move ksols {
-                                    let vsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, value, kpair.0)?
-                                    for vpair in move vsols {
-                                        let full_tail: Vec<Value> = tpair.1.clone()
-                                        full_tail.push(kpair.1.clone())
-                                        insert_ref_tail(mut obj, full_tail.view_of(), vpair.1, full_key)?
-                                    }
-                                }
-                            }
-                        }
-                    },
-                    _ => {},
+    // Fast Case 0: Pure boolean complete rule(s) (`allow if { ... }`, `tenant_ok if { ... }`, etc.)
+    if rg.all_bool_complete && rg.has_complete {
+        let sink: DfsSink = DfsSink.new()
+        let env: Env = Env.new()
+        for ci in 0u64..rg.clauses.len() {
+            let cref: RuleClauseRef = rg.clauses[ci]
+            if prog.modules[cref.mod_idx].rules[cref.rule_idx] is .Complete { body, .. } {
+                dfs_run_stmts(
+                    prog, .Some(cref.mod_idx), mut st, body.view_of(), 0u64,
+                    mut env, "", prog.undef_val, "", prog.undef_val,
+                    DFS_FIRST_TRUE, .None, .None, rg.full_key, mut sink,
+                )?
+                if sink.matched {
+                    return Value.Bool(true)
                 }
             }
         }
-        // Apply ref-head defaults if leaf path wasn't produced
-        for mi in 0u64..prog.modules.len() {
-            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-            for ri in 0u64..prog.modules[mi].rules.len() {
-                if prog.modules[mi].rules[ri] is .Default { path, value, .. } {
-                    if path.len() > 1u64 && path[0] == rule_name {
-                        let tail_vals: Vec<Value> = Vec.with_capacity(path.len() - 1u64)
-                        for j in 1u64..path.len() { tail_vals.push(Value.String(path[j].clone())) }
-                        let existing: Value = object_get_path(obj, tail_vals.view_of(), Value.Undefined)
-                        if existing.is_undefined() {
-                            let dsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, value, Env.new())?
-                            if !dsols.is_empty() {
-                                insert_ref_tail(mut obj, tail_vals.view_of(), dsols[0].1.clone(), full_key)?
+        // Fallback to `default`
+        if rg.has_default {
+            for di in 0u64..rg.defaults.len() {
+                let dref: RuleClauseRef = rg.defaults[di]
+                if prog.modules[dref.mod_idx].rules[dref.rule_idx] is .Default { path, value, .. } {
+                    if path.len() == 1u64 {
+                        let v_opt: Option<Value> = eval_expr_single(prog, .Some(dref.mod_idx), mut st, value, env, "", prog.undef_val, "", prog.undef_val)?
+                        if v_opt is .Some(v) {
+                            return v
+                        }
+                    }
+                }
+            }
+        }
+        return Value.Undefined
+    }
+
+    // Case 1: Ref-head rules (`a.b.c := v`, `a.b contains x`, `a.b[k] := v`)
+    if rg.has_ref_head {
+        let obj: Value = Value.empty_object()
+        for ci in 0u64..rg.clauses.len() {
+            let cref: RuleClauseRef = rg.clauses[ci]
+            let mi: u64 = cref.mod_idx
+            match prog.modules[mi].rules[cref.rule_idx] {
+                .Complete { ref_tail, value, body, else_branch, .. } => {
+                    if ref_tail.is_empty() { continue }
+                    let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
+                    let produced: bool = false
+                    for ei in 0u64..envs.len() {
+                        let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), envs[ei])?
+                        for tpair in move tail_sols {
+                            let vsols: Vec<(Env, Value)> = match value {
+                                .Some(ve) => eval_expr_all(prog, .Some(mi), mut st, ve, tpair.0)?,
+                                .None => {
+                                    let s: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                                    s.push((tpair.0.clone(), Value.Bool(true)))
+                                    s
+                                },
                             }
+                            for vpair in move vsols {
+                                produced = true
+                                insert_ref_tail(mut obj, tpair.1.view_of(), vpair.1, rg.full_key)?
+                            }
+                        }
+                    }
+                    if !produced {
+                        if else_branch is .Some(eb) {
+                            let ev: Value = eval_else_chain(prog, mi, mut st, eb.view(), Env.new(), rg.full_key)?
+                            if ev.is_defined() {
+                                let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), Env.new())?
+                                for tpair in move tail_sols {
+                                    insert_ref_tail(mut obj, tpair.1.view_of(), ev.clone(), rg.full_key)?
+                                }
+                            }
+                        }
+                    }
+                },
+                .PartialSet { ref_tail, key, body, .. } => {
+                    if ref_tail.is_empty() { continue }
+                    let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
+                    for ei in 0u64..envs.len() {
+                        let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), envs[ei])?
+                        for tpair in move tail_sols {
+                            let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, key, tpair.0)?
+                            for kpair in move ksols {
+                                insert_ref_tail_set(mut obj, tpair.1.view_of(), kpair.1, rg.full_key)?
+                            }
+                        }
+                    }
+                },
+                .PartialObject { ref_tail, key, value, body, .. } => {
+                    if ref_tail.is_empty() { continue }
+                    let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
+                    for ei in 0u64..envs.len() {
+                        let tail_sols: Vec<(Env, Vec<Value>)> = eval_ref_tail_keys(prog, mi, mut st, ref_tail.view_of(), envs[ei])?
+                        for tpair in move tail_sols {
+                            let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, key, tpair.0)?
+                            for kpair in move ksols {
+                                let vsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, value, kpair.0)?
+                                for vpair in move vsols {
+                                    let full_tail: Vec<Value> = tpair.1.clone()
+                                    full_tail.push(kpair.1.clone())
+                                    insert_ref_tail(mut obj, full_tail.view_of(), vpair.1, rg.full_key)?
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        for di in 0u64..rg.defaults.len() {
+            let dref: RuleClauseRef = rg.defaults[di]
+            let mi: u64 = dref.mod_idx
+            if prog.modules[mi].rules[dref.rule_idx] is .Default { path, value, .. } {
+                if path.len() > 1u64 {
+                    let tail_vals: Vec<Value> = Vec.with_capacity(path.len() - 1u64)
+                    for j in 1u64..path.len() { tail_vals.push(Value.String(path[j].clone())) }
+                    let existing: Value = object_get_path(obj, tail_vals.view_of(), Value.Undefined)
+                    if existing.is_undefined() {
+                        let dsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, value, Env.new())?
+                        if !dsols.is_empty() {
+                            insert_ref_tail(mut obj, tail_vals.view_of(), dsols[0].1.clone(), rg.full_key)?
                         }
                     }
                 }
@@ -958,94 +2882,83 @@ priv fn eval_rule_in_pkg_body(
     }
 
     // Case 2: Partial Set Rule (`roles contains r if ...` or `roles[r] { ... }`)
-    if has_partial_set && !has_complete && !has_partial_obj {
-        let items: Vec<Value> = Vec.new()
-        for mi in 0u64..prog.modules.len() {
-            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-            for ri in 0u64..prog.modules[mi].rules.len() {
-                if prog.modules[mi].rules[ri] is .PartialSet { name, key, body, .. } {
-                    if name != rule_name { continue }
-                    let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
-                    for ei in 0u64..envs.len() {
-                        let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, key, envs[ei])?
-                        for kpair in move ksols {
-                            items.push(kpair.1)
-                        }
-                    }
-                }
+    if rg.has_partial_set && !rg.has_complete && !rg.has_partial_obj {
+        let sink: DfsSink = DfsSink.new()
+        let env: Env = Env.new()
+        for ci in 0u64..rg.clauses.len() {
+            let cref: RuleClauseRef = rg.clauses[ci]
+            if prog.modules[cref.mod_idx].rules[cref.rule_idx] is .PartialSet { key, body, .. } {
+                dfs_run_stmts(
+                    prog, .Some(cref.mod_idx), mut st, body.view_of(), 0u64,
+                    mut env, "", prog.undef_val, "", prog.undef_val,
+                    DFS_COLLECT_TERMS, .Some(key), .None, rg.full_key, mut sink,
+                )?
             }
         }
-        return Value.make_set(move items)
+        return Value.make_set(move sink.items)
     }
 
     // Case 3: Partial Object Rule (`scores[k] := v if ...`)
-    if has_partial_obj && !has_complete && !has_partial_set {
-        let obj: Value = Value.empty_object()
-        for mi in 0u64..prog.modules.len() {
-            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-            for ri in 0u64..prog.modules[mi].rules.len() {
-                if prog.modules[mi].rules[ri] is .PartialObject { name, key, value, body, .. } {
-                    if name != rule_name { continue }
-                    let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
-                    for ei in 0u64..envs.len() {
-                        let ksols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, key, envs[ei])?
-                        for kpair in move ksols {
-                            let vsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, value, kpair.0)?
-                            for vpair in move vsols {
-                                if obj.object_get(kpair.1) is .Some(existing) {
-                                    if !(value_cmp(existing, vpair.1) is .Equal) {
-                                        fail RegoError.conflict(full_key)
-                                    }
-                                } else {
-                                    obj.object_insert(kpair.1.clone(), vpair.1)
-                                }
-                            }
-                        }
-                    }
-                }
+    if rg.has_partial_obj && !rg.has_complete && !rg.has_partial_set {
+        let sink: DfsSink = DfsSink.new()
+        let env: Env = Env.new()
+        for ci in 0u64..rg.clauses.len() {
+            let cref: RuleClauseRef = rg.clauses[ci]
+            if prog.modules[cref.mod_idx].rules[cref.rule_idx] is .PartialObject { key, value, body, .. } {
+                dfs_run_stmts(
+                    prog, .Some(cref.mod_idx), mut st, body.view_of(), 0u64,
+                    mut env, "", prog.undef_val, "", prog.undef_val,
+                    DFS_COLLECT_OBJ, .Some(key), .Some(value), rg.full_key, mut sink,
+                )?
             }
         }
-        return obj
+        return move sink.obj
     }
 
-    // Case 4: Complete Rule (with optional `else` chains and `default`)
+    // Case 4: Complete Rule (with value expression, optional `else` chains, and `default`)
     let result: Value = Value.Undefined
-    if has_complete {
-        for mi in 0u64..prog.modules.len() {
-            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-            for ri in 0u64..prog.modules[mi].rules.len() {
-                if prog.modules[mi].rules[ri] is .Complete { name, value, body, else_branch, .. } {
-                    if name != rule_name { continue }
-                    let envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), Env.new())?
-                    let rule_val: Value = Value.Undefined
-                    for ei in 0u64..envs.len() {
-                        let vsols: Vec<(Env, Value)> = match value {
-                            .Some(ve) => eval_expr_all(prog, .Some(mi), mut st, ve, envs[ei])?,
-                            .None => {
-                                let s: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-                                s.push((envs[ei].clone(), Value.Bool(true)))
-                                s
-                            },
-                        }
-                        for vpair in move vsols {
-                            if rule_val.is_undefined() {
-                                rule_val = vpair.1
-                            } else if !(value_cmp(rule_val, vpair.1) is .Equal) {
-                                fail RegoError.conflict(full_key)
+    if rg.has_complete {
+        let env: Env = Env.new()
+        for ci in 0u64..rg.clauses.len() {
+            let cref: RuleClauseRef = rg.clauses[ci]
+            let mi: u64 = cref.mod_idx
+            if prog.modules[mi].rules[cref.rule_idx] is .Complete { value, body, else_branch, .. } {
+                let rule_val: Value = if body.is_empty() {
+                    match value {
+                        .Some(ve) => {
+                            if expr_is_deterministic(prog, .Some(mi), env, "", "", ve) {
+                                eval_expr_single(prog, .Some(mi), mut st, ve, env, "", prog.undef_val, "", prog.undef_val)? ?? Value.Undefined
+                            } else {
+                                let vsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, ve, Env.new())?
+                                let rv: Value = Value.Undefined
+                                for vpair in move vsols {
+                                    if rv.is_undefined() { rv = vpair.1 }
+                                    else if !value_eq(rv, vpair.1) { fail RegoError.conflict(rg.full_key) }
+                                }
+                                rv
                             }
-                        }
+                        },
+                        .None => Value.Bool(true),
                     }
-                    if rule_val.is_undefined() {
-                        if else_branch is .Some(eb) {
-                            rule_val = eval_else_chain(prog, mi, mut st, eb.view(), Env.new(), full_key)?
-                        }
+                } else {
+                    let sink: DfsSink = DfsSink.new()
+                    dfs_run_stmts(
+                        prog, .Some(mi), mut st, body.view_of(), 0u64,
+                        mut env, "", prog.undef_val, "", prog.undef_val,
+                        DFS_COMPLETE_VAL, opt_expr_view(value), .None, rg.full_key, mut sink,
+                    )?
+                    move sink.result
+                }
+                if rule_val.is_undefined() {
+                    if else_branch is .Some(eb) {
+                        rule_val = eval_else_chain(prog, mi, mut st, eb.view(), Env.new(), rg.full_key)?
                     }
-                    if rule_val.is_defined() {
-                        if result.is_undefined() {
-                            result = move rule_val
-                        } else if !(value_cmp(result, rule_val) is .Equal) {
-                            fail RegoError.conflict(full_key)
-                        }
+                }
+                if rule_val.is_defined() {
+                    if result.is_undefined() {
+                        result = move rule_val
+                    } else if !value_eq(result, rule_val) {
+                        fail RegoError.conflict(rg.full_key)
                     }
                 }
             }
@@ -1056,17 +2969,19 @@ priv fn eval_rule_in_pkg_body(
         return result
     }
 
-    // Fallback to `default` rule if none of the complete bodies succeeded
-    if has_default {
-        for mi in 0u64..prog.modules.len() {
-            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-            for ri in 0u64..prog.modules[mi].rules.len() {
-                if prog.modules[mi].rules[ri] is .Default { path, value, .. } {
-                    if path.len() == 1u64 && path[0] == rule_name {
+    if rg.has_default {
+        let env: Env = Env.new()
+        for di in 0u64..rg.defaults.len() {
+            let dref: RuleClauseRef = rg.defaults[di]
+            let mi: u64 = dref.mod_idx
+            if prog.modules[mi].rules[dref.rule_idx] is .Default { path, value, .. } {
+                if path.len() == 1u64 {
+                    if expr_is_deterministic(prog, .Some(mi), env, "", "", value) {
+                        let v_opt: Option<Value> = eval_expr_single(prog, .Some(mi), mut st, value, env, "", prog.undef_val, "", prog.undef_val)?
+                        if v_opt is .Some(v) { return v }
+                    } else {
                         let dsols: Vec<(Env, Value)> = eval_expr_all(prog, .Some(mi), mut st, value, Env.new())?
-                        if !dsols.is_empty() {
-                            return dsols[0].1.clone()
-                        }
+                        if !dsols.is_empty() { return dsols[0].1.clone() }
                     }
                 }
             }
@@ -1082,13 +2997,12 @@ priv fn materialize_data_node(
     mut st: EvalState,
     prefix: [str],
 ) -> Value fails { RegoError } {
-    if !prefix.is_empty() {
+    if !prefix.is_empty() && !st.with_stack.is_empty() {
         if lookup_data_with_override(st, prefix) is .Some(ov) {
             return ov
         }
     }
 
-    // Start from base_data at `prefix` (if object)
     let obj: Value = match lookup_base_data_str(prog.base_data, prefix) {
         .Some(v) => {
             if v is .Object(_) {
@@ -1102,36 +3016,27 @@ priv fn materialize_data_node(
         .None => Value.empty_object(),
     }
 
-    // Collect distinct rule names directly in package `prefix`
-    let seen_rules: Vec<str> = Vec.new()
-    let child_pkgs: Vec<str> = Vec.new()
-
-    for mi in 0u64..prog.modules.len() {
-        let mp: [str] = prog.modules[mi].package_path.view_of()
-        if pkg_matches_parts(mp, prefix) {
-            for ri in 0u64..prog.modules[mi].rules.len() {
-                match prog.modules[mi].rules[ri] {
-                    .Function { .. } => {},
-                    other => {
-                        let rn: str = rule_name_of(other).to_owned()
-                        if !rn.is_empty() && !vec_contains_str(seen_rules.view_of(), rn) {
-                            seen_rules.push(move rn)
-                        }
-                    },
-                }
-            }
-        } else if mp.len > prefix.len && pkg_starts_with(mp, prefix) {
-            let child_seg: str = mp[prefix.len].clone()
-            if !vec_contains_str(child_pkgs.view_of(), child_seg) {
-                child_pkgs.push(move child_seg)
+    // Evaluate rules directly in package `prefix` using the pre-built index
+    if lookup_pkg_id_parts(prog, prefix) is .Some(pid) {
+        let rids: [u64] = prog.index.pkgs[pid].rule_ids.view_of()
+        for i in 0u64..rids.len {
+            let rid: u64 = rids[i]
+            let val: Value = eval_rule_by_id(prog, mut st, rid)?
+            if val.is_defined() {
+                obj.object_insert_str(prog.index.rule_groups[rid].name, move val)
             }
         }
     }
 
-    for i in 0u64..seen_rules.len() {
-        let val: Value = eval_rule_in_pkg(prog, mut st, prefix, seen_rules[i])?
-        if val.is_defined() {
-            obj.object_insert_str(seen_rules[i], move val)
+    // Collect distinct direct child packages
+    let child_pkgs: Vec<str> = Vec.new()
+    for pi in 0u64..prog.index.pkgs.len() {
+        let mp: [str] = prog.index.pkgs[pi].parts.view_of()
+        if mp.len > prefix.len && pkg_starts_with(mp, prefix) {
+            let child_seg: str = mp[prefix.len].clone()
+            if !vec_contains_str(child_pkgs.view_of(), child_seg) {
+                child_pkgs.push(move child_seg)
+            }
         }
     }
 
@@ -1169,56 +3074,54 @@ priv fn eval_user_function(
 
     let res: Result<Value, RegoError> = try {
         let result: Value = Value.Undefined
-        for mi in 0u64..prog.modules.len() {
-            if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-            for ri in 0u64..prog.modules[mi].rules.len() {
-                if prog.modules[mi].rules[ri] is .Function { name, params, value, body, else_branch, .. } {
-                    if name != fn_name || params.len() != args.len { continue }
-                    // Unify parameters with argument values
-                    let param_envs: Vec<Env> = Vec.with_capacity(1u64)
-                    param_envs.push(Env.new())
-                    for pi in 0u64..params.len() {
-                        let next_envs: Vec<Env> = Vec.new()
-                        for ei in 0u64..param_envs.len() {
-                            let step: Vec<Env> = unify_pattern_val(prog, .Some(mi), mut st, params[pi], args[pi], param_envs[ei], false)?
-                            for s in move step { next_envs.push(move s) }
-                        }
-                        param_envs = move next_envs
-                        if param_envs.is_empty() { break }
-                    }
-                    if param_envs.is_empty() { continue }
-
-                    let clause_val: Value = Value.Undefined
-                    for ei in 0u64..param_envs.len() {
-                        let body_envs: Vec<Env> = eval_stmts(prog, .Some(mi), mut st, body.view_of(), param_envs[ei])?
-                        for bi in 0u64..body_envs.len() {
-                            let vsols: Vec<(Env, Value)> = match value {
-                                .Some(ve) => eval_expr_all(prog, .Some(mi), mut st, ve, body_envs[bi])?,
-                                .None => {
-                                    let s: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-                                    s.push((body_envs[bi].clone(), Value.Bool(true)))
-                                    s
-                                },
+        if lookup_pkg_id_parts(prog, pkg) is .Some(pid) {
+            if prog.index.pkgs[pid].funcs.get_view_str(fn_name) is .Some(flist) {
+                for fi in 0u64..flist.len() {
+                    let fref: FuncClauseRef = flist[fi]
+                    if fref.arity != args.len { continue }
+                    let mi: u64 = fref.mod_idx
+                    if prog.modules[mi].rules[fref.rule_idx] is .Function { params, value, body, else_branch, .. } {
+                        let param_envs: Vec<Env> = Vec.with_capacity(1u64)
+                        param_envs.push(Env.new())
+                        for pi in 0u64..params.len() {
+                            let next_envs: Vec<Env> = Vec.new()
+                            for ei in 0u64..param_envs.len() {
+                                let step: Vec<Env> = unify_pattern_val(prog, .Some(mi), mut st, params[pi], args[pi], param_envs[ei], false)?
+                                for s in move step { next_envs.push(move s) }
                             }
-                            for vpair in move vsols {
+                            param_envs = move next_envs
+                            if param_envs.is_empty() { break }
+                        }
+                        if param_envs.is_empty() { continue }
+
+                        let clause_val: Value = Value.Undefined
+                        for ei in 0u64..param_envs.len() {
+                            let sink: DfsSink = DfsSink.new()
+                            let wenv: Env = param_envs[ei].clone()
+                            dfs_run_stmts(
+                                prog, .Some(mi), mut st, body.view_of(), 0u64,
+                                mut wenv, "", prog.undef_val, "", prog.undef_val,
+                                DFS_COMPLETE_VAL, opt_expr_view(value), .None, fn_label, mut sink,
+                            )?
+                            if sink.result.is_defined() {
                                 if clause_val.is_undefined() {
-                                    clause_val = vpair.1
-                                } else if !(value_cmp(clause_val, vpair.1) is .Equal) {
+                                    clause_val = move sink.result
+                                } else if !value_eq(clause_val, sink.result) {
                                     fail RegoError.conflict(fn_label)
                                 }
                             }
-                        }
-                        if clause_val.is_undefined() {
-                            if else_branch is .Some(eb) {
-                                clause_val = eval_else_chain(prog, mi, mut st, eb.view(), param_envs[ei], fn_label)?
+                            if clause_val.is_undefined() {
+                                if else_branch is .Some(eb) {
+                                    clause_val = eval_else_chain(prog, mi, mut st, eb.view(), param_envs[ei], fn_label)?
+                                }
                             }
                         }
-                    }
-                    if clause_val.is_defined() {
-                        if result.is_undefined() {
-                            result = move clause_val
-                        } else if !(value_cmp(result, clause_val) is .Equal) {
-                            fail RegoError.conflict(fn_label)
+                        if clause_val.is_defined() {
+                            if result.is_undefined() {
+                                result = move clause_val
+                            } else if !value_eq(result, clause_val) {
+                                fail RegoError.conflict(fn_label)
+                            }
                         }
                     }
                 }
@@ -1242,33 +3145,38 @@ priv fn resolve_data_path(
     if segs.is_empty() {
         return materialize_data_node(prog, mut st, segs)?
     }
-    // Check `with data...` override first
-    if lookup_data_with_override(st, segs) is .Some(ov) {
-        return ov
-    }
-    // Check if any prefix `segs[0..k]` is a rule in package `segs[0..k-1]`!
-    for k in 1u64..=segs.len {
-        let pkg: [str] = segs[0u64..(k - 1u64)]
-        let rname: str = segs[k - 1u64].clone()
-        if package_has_rule(prog, pkg, rname) {
-            let rv: Value = eval_rule_in_pkg(prog, mut st, pkg, rname)?
-            if rv.is_undefined() { return Value.Undefined }
-            let cur: Value = move rv
-            for rem in k..segs.len {
-                if cur.object_get_str(segs[rem]) is .Some(next) {
-                    cur = move next
-                } else {
-                    return Value.Undefined
-                }
-            }
-            return apply_deeper_data_overrides(st, segs, move cur)
+    if !st.with_stack.is_empty() {
+        if lookup_data_with_override(st, segs) is .Some(ov) {
+            return ov
         }
     }
-    // Check if `segs` is a package or package prefix
+    // Check if any prefix `segs[0..k]` is a rule in package `segs[0..k-1]`
+    for k in 1u64..=segs.len {
+        let pkg: [str] = segs[0u64..(k - 1u64)]
+        if lookup_rule_id(prog, pkg, segs[k - 1u64]) is .Some(rid) {
+            let rv: Value = eval_rule_by_id(prog, mut st, rid)?
+            if rv.is_undefined() { return Value.Undefined }
+            if k == segs.len {
+                return apply_deeper_data_overrides(st, segs, move rv)
+            }
+            let cur: view Value = rv
+            let found: bool = for rem in k..segs.len {
+                if cur.object_get_str_view(segs[rem]) is .Some(next) {
+                    cur = next
+                } else {
+                    break false
+                }
+            } else {
+                true
+            }
+            if !found { return Value.Undefined }
+            let leaf: Value = cur.to_owned()
+            return apply_deeper_data_overrides(st, segs, move leaf)
+        }
+    }
     if has_package_or_prefix(prog, segs) {
         return materialize_data_node(prog, mut st, segs)?
     }
-    // Otherwise look up in base_data
     let base_val: Value = lookup_base_data_str(prog.base_data, segs) ?? Value.Undefined
     apply_deeper_data_overrides(st, segs, move base_val)
 }
@@ -1326,7 +3234,6 @@ priv fn apply_ref_keys(
                         let var_name: str = name.clone()
                         for pair in move cur {
                             if is_unbound_local_var(prog, mod_idx, pair.0, var_name) {
-                                // Iterate & bind `var_name`!
                                 match pair.1 {
                                     .Array(xs) => {
                                         for i in 0u64..xs.len() {
@@ -1408,7 +3315,6 @@ priv fn eval_ref_all(
     keys: [RefKey],
     env: Env,
 ) -> Vec<(Env, Value)> fails { RegoError } {
-    // Check if `base` is `data`, `input`, or an import alias pointing to `data.*` / `input.*`
     if base is .Var { name, .. } {
         let resolved_root: Option<Vec<str>> = if name == "data" {
             let v: Vec<str> = Vec.with_capacity(1u64)
@@ -1426,7 +3332,6 @@ priv fn eval_ref_all(
 
         if resolved_root is .Some(rpath) {
             if !rpath.is_empty() && rpath[0] == "data" {
-                // Collect leading static string keys to resolve lazily without materializing all of `data`
                 let segs: Vec<str> = Vec.new()
                 for i in 1u64..rpath.len() { segs.push(rpath[i].clone()) }
                 let consumed: u64 = 0u64
@@ -1446,11 +3351,9 @@ priv fn eval_ref_all(
                             }
                         },
                     }
-                    // Stop extending static segs if we already hit a concrete rule (remaining keys index into its value)
                     if segs.len() >= 1u64 {
                         let pkg_part: [str] = segs.view_of()[0u64..(segs.len() - 1u64)]
-                        let rule_part: str = segs[segs.len() - 1u64].clone()
-                        if package_has_rule(prog, pkg_part, rule_part) {
+                        if package_has_rule(prog, pkg_part, segs[segs.len() - 1u64]) {
                             break
                         }
                     }
@@ -1459,6 +3362,45 @@ priv fn eval_ref_all(
                 return apply_ref_keys(prog, mod_idx, mut st, keys[consumed..keys.len], env, move node_val)?
             }
             if !rpath.is_empty() && rpath[0] == "input" {
+                if st.with_stack.is_empty() {
+                    if prog.input.is_undefined() { return Vec.new() }
+                    if lookup_base_data_str_view(prog.input, rpath.view_of()[1u64..rpath.len()]) is .Some(iv) {
+                        // Fast zero-clone traversal of remaining static keys before branching!
+                        let cur_v: view Value = iv
+                        let consumed: u64 = 0u64
+                        while consumed < keys.len {
+                            match keys[consumed] {
+                                .Dot { name: seg, .. } => {
+                                    if cur_v.object_get_str_view(seg) is .Some(nv) {
+                                        cur_v = nv
+                                        consumed += 1u64
+                                    } else {
+                                        return Vec.new()
+                                    }
+                                },
+                                .Index { expr, .. } => {
+                                    if expr.view() is .Literal { value: .String(s), .. } {
+                                        if cur_v.object_get_str_view(s) is .Some(nv) {
+                                            cur_v = nv
+                                            consumed += 1u64
+                                        } else {
+                                            return Vec.new()
+                                        }
+                                    } else {
+                                        break
+                                    }
+                                },
+                            }
+                        }
+                        if consumed == keys.len {
+                            let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                            out.push((env.clone(), cur_v.to_owned()))
+                            return out
+                        }
+                        return apply_ref_keys(prog, mod_idx, mut st, keys[consumed..keys.len], env, cur_v.to_owned())?
+                    }
+                    return Vec.new()
+                }
                 let inp: Value = effective_input(prog, st)
                 let cur: Value = move inp
                 for i in 1u64..rpath.len() {
@@ -1473,7 +3415,6 @@ priv fn eval_ref_all(
         }
     }
 
-    // General case: evaluate `base`, then apply `keys`
     let base_sols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, base, env)?
     let out: Vec<(Env, Value)> = Vec.new()
     for pair in move base_sols {
@@ -1517,29 +3458,29 @@ priv fn dispatch_call_values(
     path: [str],
     arg_vals: [Value],
 ) -> Value fails { RegoError } {
-    // 1. Check `with` function mock on raw call path
-    if lookup_func_with_override(st, path) is .Some(ov) {
-        if ov.1 is .Some(target_path) {
-            return dispatch_call_values(prog, mod_idx, mut st, target_path.view_of(), arg_vals)?
+    // 1-2. Check `with` function mocks only when `with_stack` is non-empty!
+    if !st.with_stack.is_empty() {
+        if lookup_func_with_override(st, path) is .Some(ov) {
+            if ov.1 is .Some(target_path) {
+                return dispatch_call_values(prog, mod_idx, mut st, target_path.view_of(), arg_vals)?
+            }
+            return ov.0
         }
-        return ov.0
-    }
-
-    // 2. Check `with` function mock on current-package qualified path `data.<pkg>.<name>`
-    if path.len == 1u64 {
-        if mod_idx is .Some(mi) {
-            if mi < prog.modules.len() {
-                let qual: Vec<str> = Vec.with_capacity(prog.modules[mi].package_path.len() + 2u64)
-                qual.push("data")
-                for i in 0u64..prog.modules[mi].package_path.len() {
-                    qual.push(prog.modules[mi].package_path[i].clone())
-                }
-                qual.push(path[0].clone())
-                if lookup_func_with_override(st, qual.view_of()) is .Some(ov) {
-                    if ov.1 is .Some(target_path) {
-                        return dispatch_call_values(prog, mod_idx, mut st, target_path.view_of(), arg_vals)?
+        if path.len == 1u64 {
+            if mod_idx is .Some(mi) {
+                if mi < prog.index.mod_to_pkg.len() {
+                    let pid: u64 = prog.index.mod_to_pkg[mi]
+                    let parts: [str] = prog.index.pkgs[pid].parts.view_of()
+                    let qual: Vec<str> = Vec.with_capacity(parts.len + 2u64)
+                    qual.push("data")
+                    for i in 0u64..parts.len { qual.push(parts[i].clone()) }
+                    qual.push(path[0].clone())
+                    if lookup_func_with_override(st, qual.view_of()) is .Some(ov) {
+                        if ov.1 is .Some(target_path) {
+                            return dispatch_call_values(prog, mod_idx, mut st, target_path.view_of(), arg_vals)?
+                        }
+                        return ov.0
                     }
-                    return ov.0
                 }
             }
         }
@@ -1548,29 +3489,29 @@ priv fn dispatch_call_values(
     // 3. Explicit `data.<pkg...>.<fn>` user function call
     if path.len >= 2u64 && path[0] == "data" {
         let pkg: [str] = path[1u64..(path.len - 1u64)]
-        let fn_name: str = path[path.len - 1u64].clone()
-        if package_has_function(prog, pkg, fn_name, arg_vals.len) {
-            return eval_user_function(prog, mut st, pkg, fn_name, arg_vals)?
+        if package_has_function(prog, pkg, path[path.len - 1u64], arg_vals.len) {
+            return eval_user_function(prog, mut st, pkg, path[path.len - 1u64], arg_vals)?
         }
     }
 
-    // 4. Import-aliased user function call (e.g. `import data.helpers; helpers.my_fn(x)` or `import data.helpers.my_fn; my_fn(x)`)
-    if !path.is_empty() {
+    // 4. Import-aliased user function call
+    if !path.is_empty() && mod_has_import(prog, mod_idx, path[0]) {
         if lookup_import(prog, mod_idx, path[0]) is .Some(imp) {
             if !imp.is_empty() && imp[0] == "data" {
                 let expanded: Vec<str> = imp
                 for i in 1u64..path.len { expanded.push(path[i].clone()) }
                 if expanded.len() >= 2u64 {
-                    if lookup_func_with_override(st, expanded.view_of()) is .Some(ov) {
-                        if ov.1 is .Some(target_path) {
-                            return dispatch_call_values(prog, mod_idx, mut st, target_path.view_of(), arg_vals)?
+                    if !st.with_stack.is_empty() {
+                        if lookup_func_with_override(st, expanded.view_of()) is .Some(ov) {
+                            if ov.1 is .Some(target_path) {
+                                return dispatch_call_values(prog, mod_idx, mut st, target_path.view_of(), arg_vals)?
+                            }
+                            return ov.0
                         }
-                        return ov.0
                     }
                     let pkg: [str] = expanded.view_of()[1u64..(expanded.len() - 1u64)]
-                    let fn_name: str = expanded[expanded.len() - 1u64].clone()
-                    if package_has_function(prog, pkg, fn_name, arg_vals.len) {
-                        return eval_user_function(prog, mut st, pkg, fn_name, arg_vals)?
+                    if package_has_function(prog, pkg, expanded[expanded.len() - 1u64], arg_vals.len) {
+                        return eval_user_function(prog, mut st, pkg, expanded[expanded.len() - 1u64], arg_vals)?
                     }
                 }
             }
@@ -1580,22 +3521,21 @@ priv fn dispatch_call_values(
     // 5. Same-package user function call
     if path.len == 1u64 {
         if mod_idx is .Some(mi) {
-            if mi < prog.modules.len() {
-                let pkg: [str] = prog.modules[mi].package_path.view_of()
-                if package_has_function(prog, pkg, path[0], arg_vals.len) {
-                    return eval_user_function(prog, mut st, pkg, path[0], arg_vals)?
+            if mi < prog.index.mod_to_pkg.len() {
+                let pid: u64 = prog.index.mod_to_pkg[mi]
+                if package_has_function_by_pid(prog, pid, path[0], arg_vals.len) {
+                    return eval_user_function(prog, mut st, prog.index.pkgs[pid].parts.view_of(), path[0], arg_vals)?
                 }
             }
         }
     }
 
-    // 6. Standard OPA built-in function
-    let full_name: str = join_pkg_path(path)
-    if is_builtin(full_name) {
-        return eval_builtin(full_name, arg_vals)
+    // 6. Standard OPA built-in function (direct dispatch without double-scan!)
+    if path.len == 1u64 {
+        return eval_builtin(path[0], arg_vals)
     }
-
-    Value.Undefined
+    let full_name: str = join_pkg_path(path)
+    eval_builtin(full_name, arg_vals)
 }
 
 // --- Core Expression Evaluator ---
@@ -1608,6 +3548,17 @@ pub fn eval_expr_all(
     expr: Expr,
     env: Env,
 ) -> Vec<(Env, Value)> fails { RegoError } {
+    if expr_is_deterministic(prog, mod_idx, env, "", "", expr) {
+        let v_opt: Option<Value> = eval_expr_single(prog, mod_idx, mut st, expr, env, "", prog.undef_val, "", prog.undef_val)?
+        return match v_opt {
+            .Some(v) => {
+                let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
+                out.push((env.clone(), move v))
+                out
+            },
+            .None => Vec.new(),
+        }
+    }
     state_enter(mut st)?
     let res: Result<Vec<(Env, Value)>, RegoError> = try {
         eval_expr_inner(prog, mod_idx, mut st, expr, env)?
@@ -1634,72 +3585,16 @@ priv fn eval_expr_inner(
         },
         .Wildcard { .. } => Vec.new(),
         .Var { name, .. } => {
-            if name == "input" {
-                let v: Value = effective_input(prog, st)
-                if v.is_undefined() { return Vec.new() }
-                let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-                out.push((env.clone(), move v))
-                return out
-            }
-            if name == "data" {
-                let empty: Vec<str> = Vec.new()
-                let v: Value = materialize_data_node(prog, mut st, empty.view_of())?
-                let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-                out.push((env.clone(), move v))
-                return out
-            }
-            if env.get(name) is .Some(v) {
-                let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-                out.push((env.clone(), move v))
-                return out
-            }
-            if env.is_declared(name) {
-                return Vec.new()
-            }
-            if lookup_import(prog, mod_idx, name) is .Some(imp) {
-                if !imp.is_empty() && imp[0] == "data" {
-                    let v: Value = resolve_data_path(prog, mut st, imp.view_of()[1u64..imp.len()])?
-                    if v.is_undefined() { return Vec.new() }
+            let v_opt: Option<Value> = eval_expr_single_inner(prog, mod_idx, mut st, expr, env, "", prog.undef_val, "", prog.undef_val)?
+            let _ = name
+            match v_opt {
+                .Some(v) => {
                     let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
                     out.push((env.clone(), move v))
-                    return out
-                }
-                if !imp.is_empty() && imp[0] == "input" {
-                    let cur: Value = effective_input(prog, st)
-                    for i in 1u64..imp.len() {
-                        if cur.object_get_str(imp[i]) is .Some(next) {
-                            cur = move next
-                        } else {
-                            return Vec.new()
-                        }
-                    }
-                    if cur.is_undefined() { return Vec.new() }
-                    let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-                    out.push((env.clone(), move cur))
-                    return out
-                }
+                    out
+                },
+                .None => Vec.new(),
             }
-            if mod_idx is .Some(mi) {
-                if mi < prog.modules.len() {
-                    let pkg: [str] = prog.modules[mi].package_path.view_of()
-                    if package_has_rule(prog, pkg, name) {
-                        let v: Value = eval_rule_in_pkg(prog, mut st, pkg, name)?
-                        if v.is_undefined() { return Vec.new() }
-                        let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-                        out.push((env.clone(), move v))
-                        return out
-                    }
-                    let full: Vec<str> = prog.modules[mi].package_path.clone()
-                    full.push(name.clone())
-                    let v: Value = resolve_data_path(prog, mut st, full.view_of())?
-                    if v.is_defined() {
-                        let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-                        out.push((env.clone(), move v))
-                        return out
-                    }
-                }
-            }
-            Vec.new()
         },
         .Ref { base, keys, .. } => {
             eval_ref_all(prog, mod_idx, mut st, base.view(), keys.view_of(), env)?
@@ -1746,51 +3641,39 @@ priv fn eval_expr_inner(
             out
         },
         .ArrayComp { term, body, .. } => {
-            let envs: Vec<Env> = eval_stmts(prog, mod_idx, mut st, body.view_of(), env)?
-            let items: Vec<Value> = Vec.with_capacity(envs.len())
-            for i in 0u64..envs.len() {
-                let tsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, term.view(), envs[i])?
-                for tpair in move tsols {
-                    items.push(tpair.1)
-                }
-            }
+            let sink: DfsSink = DfsSink.new()
+            let wenv: Env = env.clone()
+            dfs_run_stmts(
+                prog, mod_idx, mut st, body.view_of(), 0u64,
+                mut wenv, "", prog.undef_val, "", prog.undef_val,
+                DFS_COLLECT_TERMS, .Some(term.view()), .None, "", mut sink,
+            )?
             let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-            out.push((env.clone(), Value.Array(move items)))
+            out.push((env.clone(), Value.Array(move sink.items)))
             out
         },
         .SetComp { term, body, .. } => {
-            let envs: Vec<Env> = eval_stmts(prog, mod_idx, mut st, body.view_of(), env)?
-            let items: Vec<Value> = Vec.with_capacity(envs.len())
-            for i in 0u64..envs.len() {
-                let tsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, term.view(), envs[i])?
-                for tpair in move tsols {
-                    items.push(tpair.1)
-                }
-            }
+            let sink: DfsSink = DfsSink.new()
+            let wenv: Env = env.clone()
+            dfs_run_stmts(
+                prog, mod_idx, mut st, body.view_of(), 0u64,
+                mut wenv, "", prog.undef_val, "", prog.undef_val,
+                DFS_COLLECT_TERMS, .Some(term.view()), .None, "", mut sink,
+            )?
             let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-            out.push((env.clone(), Value.make_set(move items)))
+            out.push((env.clone(), Value.make_set(move sink.items)))
             out
         },
         .ObjectComp { key, val, body, .. } => {
-            let envs: Vec<Env> = eval_stmts(prog, mod_idx, mut st, body.view_of(), env)?
-            let obj: Value = Value.empty_object()
-            for i in 0u64..envs.len() {
-                let ksols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, key.view(), envs[i])?
-                for kpair in move ksols {
-                    let vsols: Vec<(Env, Value)> = eval_expr_all(prog, mod_idx, mut st, val.view(), kpair.0)?
-                    for vpair in move vsols {
-                        if obj.object_get(kpair.1) is .Some(existing) {
-                            if !(value_cmp(existing, vpair.1) is .Equal) {
-                                fail RegoError.conflict("object comprehension")
-                            }
-                        } else {
-                            obj.object_insert(kpair.1.clone(), vpair.1)
-                        }
-                    }
-                }
-            }
+            let sink: DfsSink = DfsSink.new()
+            let wenv: Env = env.clone()
+            dfs_run_stmts(
+                prog, mod_idx, mut st, body.view_of(), 0u64,
+                mut wenv, "", prog.undef_val, "", prog.undef_val,
+                DFS_COLLECT_OBJ, .Some(key.view()), .Some(val.view()), "object comprehension", mut sink,
+            )?
             let out: Vec<(Env, Value)> = Vec.with_capacity(1u64)
-            out.push((env.clone(), move obj))
+            out.push((env.clone(), move sink.obj))
             out
         },
         .Call { path, args, .. } => {
@@ -1901,17 +3784,37 @@ priv fn eval_in_expr(
 }
 
 priv fn check_v_in_coll(val: Value, coll: Value) -> bool {
-    match coll {
-        .Array(xs) => {
+    match (val, coll) {
+        (.String(vs), .Array(xs)) => {
             for i in 0u64..xs.len() {
-                if value_cmp(xs[i], val) is .Equal { return true }
+                if xs[i] is .String(s) {
+                    if s == vs { return true }
+                }
             }
             false
         },
-        .Set(_) => coll.set_contains(val),
-        .Object(entries) => {
+        (.String(vs), .Set(xs)) => {
+            let n: u64 = xs.len()
+            if n <= 8u64 {
+                for i in 0u64..n {
+                    if xs[i] is .String(s) {
+                        if s == vs { return true }
+                    }
+                }
+                return false
+            }
+            coll.set_contains(val)
+        },
+        (_, .Array(xs)) => {
+            for i in 0u64..xs.len() {
+                if value_eq(xs[i], val) { return true }
+            }
+            false
+        },
+        (_, .Set(_)) => coll.set_contains(val),
+        (_, .Object(entries)) => {
             for i in 0u64..entries.len() {
-                if value_cmp(entries[i].1, val) is .Equal { return true }
+                if value_eq(entries[i].1, val) { return true }
             }
             false
         },
@@ -1924,19 +3827,19 @@ priv fn check_kv_in_coll(key: Value, val: Value, coll: Value) -> bool {
         .Array(xs) => {
             if key.as_i64() is .Some(i) {
                 if i >= 0i64 && i.to_u64() < xs.len() {
-                    return value_cmp(xs[i.to_u64()], val) is .Equal
+                    return value_eq(xs[i.to_u64()], val)
                 }
             }
             false
         },
         .Object(_) => {
-            if coll.object_get(key) is .Some(v) {
-                value_cmp(v, val) is .Equal
+            if coll.object_get_view(key) is .Some(v) {
+                value_eq(v, val)
             } else {
                 false
             }
         },
-        .Set(_) => (value_cmp(key, val) is .Equal) && coll.set_contains(val),
+        .Set(_) => value_eq(key, val) && coll.set_contains(val),
         _ => false,
     }
 }
@@ -1959,7 +3862,6 @@ priv fn eval_with_mods_push(
             .Dot { name, .. } => name.clone(),
             .Index { .. } => return .None,
         }
-        // Expand import alias on `with` target if needed
         let root: str = root_raw.clone()
         let path: Vec<Value> = Vec.new()
         if root != "input" && root != "data" {
@@ -1982,7 +3884,6 @@ priv fn eval_with_mods_push(
                 },
             }
         }
-        // Evaluate replacement value (or recognize function/builtin target for function mocking)
         let func_target: Option<Vec<str>> = extract_mock_fn_path(prog, mod_idx, mods[i].value)
         let val: Value = if func_target.is_some() {
             Value.Undefined
@@ -2038,33 +3939,23 @@ priv fn extract_mock_fn_path(prog: Program, mod_idx: Option<u64>, e: Expr) -> Op
         }
         if parts.len() >= 2u64 && parts[0] == "data" {
             let pkg: [str] = parts.view_of()[1u64..(parts.len() - 1u64)]
-            let fn_name: str = parts[parts.len() - 1u64].clone()
-            for mi in 0u64..prog.modules.len() {
-                if !pkg_matches_parts(prog.modules[mi].package_path.view_of(), pkg) { continue }
-                for ri in 0u64..prog.modules[mi].rules.len() {
-                    if prog.modules[mi].rules[ri] is .Function { name, .. } {
-                        if name == fn_name { return .Some(move parts) }
-                    }
+            if lookup_pkg_id_parts(prog, pkg) is .Some(pid) {
+                if prog.index.pkgs[pid].funcs.get_view_str(parts[parts.len() - 1u64]).is_some() {
+                    return .Some(move parts)
                 }
             }
         }
         if parts.len() == 1u64 {
             if mod_idx is .Some(mi) {
-                if mi < prog.modules.len() {
-                    let pkg: [str] = prog.modules[mi].package_path.view_of()
-                    for m2 in 0u64..prog.modules.len() {
-                        if !pkg_matches_parts(prog.modules[m2].package_path.view_of(), pkg) { continue }
-                        for ri in 0u64..prog.modules[m2].rules.len() {
-                            if prog.modules[m2].rules[ri] is .Function { name, .. } {
-                                if name == parts[0] {
-                                    let qual: Vec<str> = Vec.with_capacity(pkg.len + 2u64)
-                                    qual.push("data")
-                                    for pi in 0u64..pkg.len { qual.push(pkg[pi].clone()) }
-                                    qual.push(parts[0].clone())
-                                    return .Some(move qual)
-                                }
-                            }
-                        }
+                if mi < prog.index.mod_to_pkg.len() {
+                    let pid: u64 = prog.index.mod_to_pkg[mi]
+                    if prog.index.pkgs[pid].funcs.get_view_str(parts[0]).is_some() {
+                        let pkg: [str] = prog.index.pkgs[pid].parts.view_of()
+                        let qual: Vec<str> = Vec.with_capacity(pkg.len + 2u64)
+                        qual.push("data")
+                        for pi in 0u64..pkg.len { qual.push(pkg[pi].clone()) }
+                        qual.push(parts[0].clone())
+                        return .Some(move qual)
                     }
                 }
             }
@@ -2234,8 +4125,13 @@ priv fn eval_every_inner(
             }
             child_env.declare(val_var)
             child_env.bind(val_var, kv.1)
-            let bsols: Vec<Env> = eval_stmts(prog, mod_idx, mut st, body, child_env)?
-            if bsols.is_empty() {
+            let sink: DfsSink = DfsSink.new()
+            dfs_run_stmts(
+                prog, mod_idx, mut st, body, 0u64,
+                mut child_env, "", prog.undef_val, "", prog.undef_val,
+                DFS_FIRST_TRUE, .None, .None, "", mut sink,
+            )?
+            if !sink.matched {
                 break false
             }
         } else {
@@ -2256,20 +4152,14 @@ pub fn eval_stmts(
     stmts: [Stmt],
     init_env: Env,
 ) -> Vec<Env> fails { RegoError } {
-    let cur: Vec<Env> = Vec.with_capacity(1u64)
-    cur.push(init_env.clone())
-    for i in 0u64..stmts.len {
-        let next: Vec<Env> = Vec.new()
-        for ei in 0u64..cur.len() {
-            let step: Vec<(Env, Value)> = eval_stmt_all(prog, mod_idx, mut st, stmts[i], cur[ei], false)?
-            for pair in move step {
-                next.push(pair.0)
-            }
-        }
-        cur = move next
-        if cur.is_empty() { return cur }
-    }
-    cur
+    let sink: DfsSink = DfsSink.new()
+    let wenv: Env = init_env.clone()
+    dfs_run_stmts(
+        prog, mod_idx, mut st, stmts, 0u64,
+        mut wenv, "", prog.undef_val, "", prog.undef_val,
+        DFS_COLLECT_ENVS, .None, .None, "", mut sink,
+    )?
+    move sink.envs
 }
 
 // --- Top-Level Query & Rule Evaluation Entry Points ---
@@ -2283,8 +4173,8 @@ pub fn eval_query_ast(
     if query.stmts.is_empty() {
         return Vec.new()
     }
-    // Single value expression query (not `not`, `:=`, `=`) preserves `Bool(false)` as a result,
-    // matching OPA / Regorus `eval_query("1 > 2")` and `eval_query("data.pkg.allow")`.
+    ensure_memo_slots(mut st, prog.index.rule_groups.len())
+
     let single_val_query: bool = if query.stmts.len() == 1u64 {
         match query.stmts[0] {
             .Expr { expr, .. } => !(expr is .Not { .. } | .Assign { .. } | .Unify { .. }),
@@ -2313,16 +4203,89 @@ pub fn eval_query_ast(
     cur
 }
 
+@inline
+priv fn is_simple_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+@inline
+priv fn is_simple_ident_cont(b: u8) -> bool {
+    is_simple_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+/// Zero-parse fast path for simple dot-separated `data.<pkg>.<rule>` paths.
+/// Returns `.Some(value)` if `rule_path` is a clean `data.<ident>(.<ident>)*` path, or `.None` to fall back to `parse_query`.
+priv fn try_eval_simple_data_path(
+    prog: Program,
+    mut st: EvalState,
+    rule_path: str,
+) -> Option<Value> fails { RegoError } {
+    let bs: [u8] = rule_path
+    let n: u64 = bs.len
+    if n < 6u64 || bs[0] != 'd' || bs[1] != 'a' || bs[2] != 't' || bs[3] != 'a' || bs[4] != '.' {
+        return .None
+    }
+    // Validate segments & find dots in a single scan
+    let dot1: u64 = 0u64
+    let dot_count: u64 = 0u64
+    let seg_start: u64 = 5u64
+    let i: u64 = 5u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '.' {
+            if i == seg_start { return .None }
+            if dot_count == 0u64 { dot1 = i }
+            dot_count += 1u64
+            seg_start = i + 1u64
+        } else if i == seg_start {
+            if !is_simple_ident_start(b) { return .None }
+        } else {
+            if !is_simple_ident_cont(b) { return .None }
+        }
+        i += 1u64
+    }
+    if seg_start >= n { return .None }
+
+    ensure_memo_slots(mut st, prog.index.rule_groups.len())
+
+    // Ultra-fast 2-segment path: `data.<pkg>.<rule>` (zero Vec<str> allocation & zero SipHash!)
+    if dot_count == 1u64 && st.with_stack.is_empty() {
+        let pkg_v: view str = rule_path[5u64..dot1]
+        let rule_v: view str = rule_path[(dot1 + 1u64)..n]
+        if lookup_pkg_id_str(prog, pkg_v) is .Some(pid) {
+            if lookup_rule_id_in_pkg_id(prog, pid, rule_v) is .Some(rid) {
+                return .Some(eval_rule_by_id(prog, mut st, rid)?)
+            }
+        }
+    }
+
+    // General multi-segment `data.a.b.c` path without invoking lexer/parser
+    let segs: Vec<str> = Vec.with_capacity(dot_count + 1u64)
+    let start: u64 = 5u64
+    for pos in 5u64..n {
+        if bs[pos] == '.' {
+            segs.push(rule_path[start..pos].clone())
+            start = pos + 1u64
+        }
+    }
+    segs.push(rule_path[start..n].clone())
+    .Some(resolve_data_path(prog, mut st, segs.view_of())?)
+}
+
 /// Evaluates a rule path such as `"data.authz.allow"` or `"data.policy.mount_device"`.
 pub fn eval_rule_path(
     prog: Program,
     mut st: EvalState,
     rule_path: str,
 ) -> Value fails { RegoError } {
+    if try_eval_simple_data_path(prog, mut st, rule_path)? is .Some(v) {
+        return v
+    }
     let q: Query = parse_query(rule_path)?
     if q.stmts.len() != 1u64 {
         fail RegoError.eval("eval_rule expects a single rule reference path")
     }
+    ensure_memo_slots(mut st, prog.index.rule_groups.len())
     let sols: Vec<(Env, Value)> = match q.stmts[0] {
         .Expr { expr, .. } => eval_expr_all(prog, .None, mut st, expr, Env.new())?,
         _ => fail RegoError.eval("eval_rule expects a rule reference expression"),

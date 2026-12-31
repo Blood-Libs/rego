@@ -1,0 +1,1629 @@
+/// Pre-compiled fast evaluation IR and direct-opcode evaluator for deterministic OPA Rego rules.
+/// Eliminates runtime AST determinism scans, SecureMap/SipHash rule lookups, Env allocations,
+/// and Value boxing on hot paths while preserving 100% OPA Rego semantics.
+namespace rego
+
+priv const FR_NONE: u8 = 0u8
+priv const FR_BOOL_COMPLETE: u8 = 1u8
+priv const FR_VALUE_COMPLETE: u8 = 2u8
+priv const FR_PARTIAL_SET: u8 = 3u8
+
+priv const B1_COUNT: u8 = 1u8
+priv const B1_LOWER: u8 = 2u8
+priv const B1_UPPER: u8 = 3u8
+priv const B1_IS_STRING: u8 = 4u8
+priv const B1_IS_NUMBER: u8 = 5u8
+priv const B1_IS_BOOLEAN: u8 = 6u8
+priv const B1_IS_ARRAY: u8 = 7u8
+priv const B1_IS_SET: u8 = 8u8
+priv const B1_IS_OBJECT: u8 = 9u8
+priv const B1_IS_NULL: u8 = 10u8
+priv const B1_TYPE_NAME: u8 = 11u8
+
+priv const B2_STARTSWITH: u8 = 1u8
+priv const B2_CONTAINS: u8 = 2u8
+priv const B2_ENDSWITH: u8 = 3u8
+
+priv const SLOT_NONE: u8 = 255u8
+
+priv enum FastExpr {
+    LitVal(Value),
+    InputRoot,
+    Input1(str),
+    Input2 { s0: str, s1: str },
+    InputPath(Vec<str>),
+    Data1(str),
+    DataPath(Vec<str>),
+    DataKeyed0 { top: str, key_expr: u64 },
+    DataKeyed1 { top: str, key_expr: u64, field: str },
+    DataKeyed { top: str, key_expr: u64, tail: Vec<str> },
+    Local(u8),
+    LocalDot { slot: u8, field: str },
+    RuleRef(u64),
+    Not(u64),
+    Binary { op: BinOp, left: u64, right: u64 },
+    InColl { val: u64, coll: u64 },
+    InLitStrs { val: u64, items: Vec<str> },
+    Builtin1 { op: u8, arg: u64 },
+    Builtin2 { op: u8, arg0: u64, arg1: u64 },
+    ArrayComp { term: u64, stmt_start: u64, stmt_len: u64 },
+    SetComp { term: u64, stmt_start: u64, stmt_len: u64 },
+}
+
+@derive(Copy)
+priv enum FastStmt {
+    Guard(u64),
+    SomeIn { slot: u8, coll: u64, break_on_emit: bool },
+    Assign { slot: u8, rhs: u64 },
+}
+
+@derive(Copy)
+priv struct FastClause {
+    priv stmt_start: u64,
+    priv stmt_len: u64,
+    priv has_head: bool,
+    priv head_expr: u64,
+}
+
+@derive(Copy)
+priv struct FastRule {
+    priv kind: u8,
+    priv clause_start: u64,
+    priv clause_len: u64,
+    priv has_default: bool,
+    priv default_expr: u64,
+}
+
+priv struct FastProgram {
+    priv exprs: Vec<FastExpr>,
+    priv stmts: Vec<FastStmt>,
+    priv clauses: Vec<FastClause>,
+    priv rules: Vec<FastRule>,
+}
+
+priv fn fast_program_empty() -> FastProgram {
+    FastProgram {
+        exprs: Vec.new(),
+        stmts: Vec.new(),
+        clauses: Vec.new(),
+        rules: Vec.new(),
+    }
+}
+
+priv fn fast_rule_none() -> FastRule {
+    FastRule {
+        kind: FR_NONE,
+        clause_start: 0u64,
+        clause_len: 0u64,
+        has_default: false,
+        default_expr: 0u64,
+    }
+}
+
+// --- Compile-Time Translation from Rego AST -> FastProgram ---
+
+priv fn fast_builtin1_id(name: str) -> u8 {
+    if name == "count" { return B1_COUNT }
+    if name == "lower" { return B1_LOWER }
+    if name == "upper" { return B1_UPPER }
+    if name == "is_string" { return B1_IS_STRING }
+    if name == "is_number" { return B1_IS_NUMBER }
+    if name == "is_boolean" { return B1_IS_BOOLEAN }
+    if name == "is_array" { return B1_IS_ARRAY }
+    if name == "is_set" { return B1_IS_SET }
+    if name == "is_object" { return B1_IS_OBJECT }
+    if name == "is_null" { return B1_IS_NULL }
+    if name == "type_name" { return B1_TYPE_NAME }
+    0u8
+}
+
+priv fn fast_builtin2_id(name: str) -> u8 {
+    if name == "startswith" { return B2_STARTSWITH }
+    if name == "contains" { return B2_CONTAINS }
+    if name == "endswith" { return B2_ENDSWITH }
+    0u8
+}
+
+priv fn scope_find_local(locals: [str], name: str) -> Option<u8> {
+    let i: u64 = locals.len
+    while i > 0u64 {
+        i -= 1u64
+        if locals[i] == name {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+priv fn ref_key_static_str(k: RefKey) -> Option<str> {
+    match k {
+        .Dot { name, .. } => .Some(name.clone()),
+        .Index { expr, .. } => {
+            if expr.view() is .Literal { value: .String(s), .. } {
+                .Some(s.clone())
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn fast_expr_uses_slot_ge(fp: FastProgram, eid: u64, min_slot: u8) -> bool {
+    match fp.exprs[eid] {
+        .Local(s) => s >= min_slot && s != SLOT_NONE,
+        .LocalDot { slot, .. } => slot >= min_slot && slot != SLOT_NONE,
+        .DataKeyed0 { key_expr, .. } => fast_expr_uses_slot_ge(fp, key_expr, min_slot),
+        .DataKeyed1 { key_expr, .. } => fast_expr_uses_slot_ge(fp, key_expr, min_slot),
+        .DataKeyed { key_expr, .. } => fast_expr_uses_slot_ge(fp, key_expr, min_slot),
+        .Not(inner) => fast_expr_uses_slot_ge(fp, inner, min_slot),
+        .Binary { left, right, .. } => fast_expr_uses_slot_ge(fp, left, min_slot) || fast_expr_uses_slot_ge(fp, right, min_slot),
+        .InColl { val, coll } => fast_expr_uses_slot_ge(fp, val, min_slot) || fast_expr_uses_slot_ge(fp, coll, min_slot),
+        .InLitStrs { val, .. } => fast_expr_uses_slot_ge(fp, val, min_slot),
+        .Builtin1 { arg, .. } => fast_expr_uses_slot_ge(fp, arg, min_slot),
+        .Builtin2 { arg0, arg1, .. } => fast_expr_uses_slot_ge(fp, arg0, min_slot) || fast_expr_uses_slot_ge(fp, arg1, min_slot),
+        .ArrayComp { .. } | .SetComp { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn compile_fast_expr(
+    prog: Program,
+    mi: u64,
+    pid: u64,
+    locals: [str],
+    expr: Expr,
+    mut fp: FastProgram,
+) -> Option<u64> {
+    match expr {
+        .Literal { value, .. } => {
+            if value.is_undefined() { return .None }
+            let id: u64 = fp.exprs.len()
+            fp.exprs.push(FastExpr.LitVal(value.clone()))
+            .Some(id)
+        },
+        .Var { name, .. } => {
+            if name == "input" {
+                let id: u64 = fp.exprs.len()
+                fp.exprs.push(FastExpr.InputRoot)
+                return .Some(id)
+            }
+            if name == "data" { return .None }
+            if scope_find_local(locals, name) is .Some(slot) {
+                let id: u64 = fp.exprs.len()
+                fp.exprs.push(FastExpr.Local(slot))
+                return .Some(id)
+            }
+            if mod_has_import(prog, .Some(mi), name) { return .None }
+            if lookup_rule_id_in_pkg_id(prog, pid, name) is .Some(rid) {
+                let id: u64 = fp.exprs.len()
+                fp.exprs.push(FastExpr.RuleRef(rid))
+                return .Some(id)
+            }
+            .None
+        },
+        .Ref { base, keys, .. } => {
+            let ks: [RefKey] = keys.view_of()
+            if ks.is_empty() { return .None }
+            if base.view() is .Var { name, .. } {
+                if name == "input" {
+                    if ks.len == 1u64 {
+                        let .Some(s0) = ref_key_static_str(ks[0]) else { return .None }
+                        let id: u64 = fp.exprs.len()
+                        fp.exprs.push(FastExpr.Input1(move s0))
+                        return .Some(id)
+                    }
+                    if ks.len == 2u64 {
+                        let .Some(s0) = ref_key_static_str(ks[0]) else { return .None }
+                        let .Some(s1) = ref_key_static_str(ks[1]) else { return .None }
+                        let id: u64 = fp.exprs.len()
+                        fp.exprs.push(FastExpr.Input2 { s0: move s0, s1: move s1 })
+                        return .Some(id)
+                    }
+                    let segs: Vec<str> = Vec.with_capacity(ks.len)
+                    for i in 0u64..ks.len {
+                        let .Some(seg) = ref_key_static_str(ks[i]) else { return .None }
+                        segs.push(move seg)
+                    }
+                    let id: u64 = fp.exprs.len()
+                    fp.exprs.push(FastExpr.InputPath(move segs))
+                    return .Some(id)
+                }
+                if name == "data" {
+                    let .Some(top_v) = ref_key_static_str(ks[0]) else { return .None }
+                    if prog.index.pkg_prefixes.contains(top_v) { return .None }
+                    let root_empty: [str; 0] = []
+                    if package_has_rule(prog, root_empty, top_v) { return .None }
+                    let all_static: bool = for i in 1u64..ks.len {
+                        if ref_key_static_str(ks[i]).is_none() { break false }
+                    } else {
+                        true
+                    }
+                    if all_static {
+                        if ks.len == 1u64 {
+                            let id: u64 = fp.exprs.len()
+                            fp.exprs.push(FastExpr.Data1(move top_v))
+                            return .Some(id)
+                        }
+                        let segs: Vec<str> = Vec.with_capacity(ks.len)
+                        segs.push(move top_v)
+                        for i in 1u64..ks.len {
+                            let .Some(seg) = ref_key_static_str(ks[i]) else { return .None }
+                            segs.push(move seg)
+                        }
+                        let id: u64 = fp.exprs.len()
+                        fp.exprs.push(FastExpr.DataPath(move segs))
+                        return .Some(id)
+                    }
+                    if ks.len >= 2u64 {
+                        if ks[1] is .Index { expr: ke, .. } {
+                            let .Some(key_eid) = compile_fast_expr(prog, mi, pid, locals, ke.view(), mut fp) else { return .None }
+                            if ks.len == 2u64 {
+                                let id: u64 = fp.exprs.len()
+                                fp.exprs.push(FastExpr.DataKeyed0 { top: move top_v, key_expr: key_eid })
+                                return .Some(id)
+                            }
+                            if ks.len == 3u64 {
+                                let .Some(f) = ref_key_static_str(ks[2]) else { return .None }
+                                let id: u64 = fp.exprs.len()
+                                fp.exprs.push(FastExpr.DataKeyed1 { top: move top_v, key_expr: key_eid, field: move f })
+                                return .Some(id)
+                            }
+                            let tail: Vec<str> = Vec.with_capacity(ks.len - 2u64)
+                            for i in 2u64..ks.len {
+                                let .Some(seg) = ref_key_static_str(ks[i]) else { return .None }
+                                tail.push(move seg)
+                            }
+                            let id: u64 = fp.exprs.len()
+                            fp.exprs.push(FastExpr.DataKeyed { top: move top_v, key_expr: key_eid, tail: move tail })
+                            return .Some(id)
+                        }
+                    }
+                    return .None
+                }
+                if ks.len == 1u64 {
+                    if scope_find_local(locals, name) is .Some(slot) {
+                        if ref_key_static_str(ks[0]) is .Some(fname) {
+                            let id: u64 = fp.exprs.len()
+                            fp.exprs.push(FastExpr.LocalDot { slot: slot, field: move fname })
+                            return .Some(id)
+                        }
+                    }
+                }
+            }
+            .None
+        },
+        .Not { inner, .. } => {
+            let .Some(iid) = compile_fast_expr(prog, mi, pid, locals, inner.view(), mut fp) else { return .None }
+            let id: u64 = fp.exprs.len()
+            fp.exprs.push(FastExpr.Not(iid))
+            .Some(id)
+        },
+        .Binary { op, left, right, .. } => {
+            let .Some(lid) = compile_fast_expr(prog, mi, pid, locals, left.view(), mut fp) else { return .None }
+            let .Some(rid) = compile_fast_expr(prog, mi, pid, locals, right.view(), mut fp) else { return .None }
+            let id: u64 = fp.exprs.len()
+            fp.exprs.push(FastExpr.Binary { op: op, left: lid, right: rid })
+            .Some(id)
+        },
+        .In { key, val, coll, .. } => {
+            if key.is_some() { return .None }
+            let .Some(vid) = compile_fast_expr(prog, mi, pid, locals, val.view(), mut fp) else { return .None }
+            if coll.view() is .Array { items, .. } {
+                let all_str_lit: bool = for i in 0u64..items.len() {
+                    if !(items[i] is .Literal { value: .String(_), .. }) { break false }
+                } else {
+                    true
+                }
+                if all_str_lit {
+                    let lit_strs: Vec<str> = Vec.with_capacity(items.len())
+                    for i in 0u64..items.len() {
+                        if items[i] is .Literal { value: .String(s), .. } {
+                            lit_strs.push(s.clone())
+                        }
+                    }
+                    let id: u64 = fp.exprs.len()
+                    fp.exprs.push(FastExpr.InLitStrs { val: vid, items: move lit_strs })
+                    return .Some(id)
+                }
+            }
+            let .Some(cid) = compile_fast_expr(prog, mi, pid, locals, coll.view(), mut fp) else { return .None }
+            let id: u64 = fp.exprs.len()
+            fp.exprs.push(FastExpr.InColl { val: vid, coll: cid })
+            .Some(id)
+        },
+        .Call { path, args, .. } => {
+            if path.len() != 1u64 { return .None }
+            let cname: view str = path[0][0..path[0].len()]
+            if mod_has_import(prog, .Some(mi), cname) { return .None }
+            if package_has_function_by_pid(prog, pid, cname, args.len()) { return .None }
+            if args.len() == 1u64 {
+                let op: u8 = fast_builtin1_id(cname)
+                if op == 0u8 { return .None }
+                let .Some(a0) = compile_fast_expr(prog, mi, pid, locals, args[0], mut fp) else { return .None }
+                let id: u64 = fp.exprs.len()
+                fp.exprs.push(FastExpr.Builtin1 { op: op, arg: a0 })
+                return .Some(id)
+            }
+            if args.len() == 2u64 {
+                let op: u8 = fast_builtin2_id(cname)
+                if op == 0u8 { return .None }
+                let .Some(a0) = compile_fast_expr(prog, mi, pid, locals, args[0], mut fp) else { return .None }
+                let .Some(a1) = compile_fast_expr(prog, mi, pid, locals, args[1], mut fp) else { return .None }
+                let id: u64 = fp.exprs.len()
+                fp.exprs.push(FastExpr.Builtin2 { op: op, arg0: a0, arg1: a1 })
+                return .Some(id)
+            }
+            .None
+        },
+        .ArrayComp { term, body, .. } => {
+            let child_locals: Vec<str> = Vec.with_capacity(locals.len + 2u64)
+            for i in 0u64..locals.len { child_locals.push(locals[i].clone()) }
+            let st_start: u64 = fp.stmts.len()
+            if !compile_fast_stmts(prog, mi, pid, body.view_of(), mut child_locals, mut fp) {
+                return .None
+            }
+            let st_len: u64 = fp.stmts.len() - st_start
+            let .Some(tid) = compile_fast_expr(prog, mi, pid, child_locals.view_of(), term.view(), mut fp) else { return .None }
+            let id: u64 = fp.exprs.len()
+            fp.exprs.push(FastExpr.ArrayComp { term: tid, stmt_start: st_start, stmt_len: st_len })
+            .Some(id)
+        },
+        .SetComp { term, body, .. } => {
+            let child_locals: Vec<str> = Vec.with_capacity(locals.len + 2u64)
+            for i in 0u64..locals.len { child_locals.push(locals[i].clone()) }
+            let st_start: u64 = fp.stmts.len()
+            if !compile_fast_stmts(prog, mi, pid, body.view_of(), mut child_locals, mut fp) {
+                return .None
+            }
+            let st_len: u64 = fp.stmts.len() - st_start
+            let .Some(tid) = compile_fast_expr(prog, mi, pid, child_locals.view_of(), term.view(), mut fp) else { return .None }
+            let id: u64 = fp.exprs.len()
+            fp.exprs.push(FastExpr.SetComp { term: tid, stmt_start: st_start, stmt_len: st_len })
+            .Some(id)
+        },
+        _ => .None,
+    }
+}
+
+priv fn compile_fast_stmts(
+    prog: Program,
+    mi: u64,
+    pid: u64,
+    stmts: [Stmt],
+    mut locals: Vec<str>,
+    mut fp: FastProgram,
+) -> bool {
+    for i in 0u64..stmts.len {
+        match stmts[i] {
+            .SomeIn { key, val, coll, with_mods, .. } => {
+                if !with_mods.is_empty() || key.is_some() { return false }
+                let .Var { name, .. } = val else { return false }
+                let .Some(cid) = compile_fast_expr(prog, mi, pid, locals.view_of(), coll, mut fp) else { return false }
+                let slot: u8 = if name == "_" {
+                    SLOT_NONE
+                } else {
+                    if scope_find_local(locals.view_of(), name).is_some() { return false }
+                    if locals.len() >= 3u64 { return false }
+                    let s: u8 = locals.len().to_u8()
+                    locals.push(name.clone())
+                    s
+                }
+                fp.stmts.push(FastStmt.SomeIn { slot: slot, coll: cid, break_on_emit: false })
+            },
+            .Expr { expr, with_mods, .. } => {
+                if !with_mods.is_empty() { return false }
+                if expr is .Assign { left, right, .. } {
+                    let .Var { name, .. } = left.view() else { return false }
+                    let .Some(rid) = compile_fast_expr(prog, mi, pid, locals.view_of(), right.view(), mut fp) else { return false }
+                    let slot: u8 = if name == "_" {
+                        SLOT_NONE
+                    } else {
+                        if scope_find_local(locals.view_of(), name).is_some() { return false }
+                        if locals.len() >= 3u64 { return false }
+                        let s: u8 = locals.len().to_u8()
+                        locals.push(name.clone())
+                        s
+                    }
+                    fp.stmts.push(FastStmt.Assign { slot: slot, rhs: rid })
+                } else {
+                    let .Some(eid) = compile_fast_expr(prog, mi, pid, locals.view_of(), expr, mut fp) else { return false }
+                    fp.stmts.push(FastStmt.Guard(eid))
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// For `PartialSet` clauses, marks any `SomeIn` whose bound slot (and any later slots) does NOT
+/// appear in `head_expr` with `break_on_emit = true`, since emitting the exact same set element
+/// more than once is a no-op!
+priv fn mark_partial_set_short_circuits(mut fp: FastProgram, st_start: u64, st_len: u64, head_eid: u64) {
+    let st_end: u64 = st_start + st_len
+    for si in st_start..st_end {
+        if fp.stmts[si] is .SomeIn { slot, coll, .. } {
+            let can_break: bool = if slot == SLOT_NONE {
+                // Check if any subsequent SomeIn/Assign slot is used by head_eid
+                let any_after_used: bool = for sj in (si + 1u64)..st_end {
+                    match fp.stmts[sj] {
+                        .SomeIn { slot: s2, .. } => {
+                            if s2 != SLOT_NONE && fast_expr_uses_slot_ge(fp, head_eid, s2) { break true }
+                        },
+                        .Assign { slot: s2, .. } => {
+                            if s2 != SLOT_NONE && fast_expr_uses_slot_ge(fp, head_eid, s2) { break true }
+                        },
+                        .Guard(_) => {},
+                    }
+                } else {
+                    false
+                }
+                !any_after_used
+            } else {
+                // Since slots are assigned strictly monotonically (0, 1, 2), `head_eid` using no slot >= `slot`
+                // proves neither this `SomeIn` nor any subsequent binding affects the emitted term!
+                !fast_expr_uses_slot_ge(fp, head_eid, slot)
+            }
+            if can_break {
+                fp.stmts[si] = FastStmt.SomeIn { slot: slot, coll: coll, break_on_emit: true }
+            }
+        }
+    }
+}
+
+priv fn compile_fast_program(prog: Program) -> FastProgram {
+    let fp: FastProgram = fast_program_empty()
+    let nr: u64 = prog.index.rule_groups.len()
+    fp.rules = Vec.with_capacity(nr)
+
+    for rid in 0u64..nr {
+        let rg: view RuleGroup = prog.index.rule_groups[rid]
+        if rg.has_ref_head || rg.has_partial_obj {
+            fp.rules.push(fast_rule_none())
+            continue
+        }
+        if rg.has_complete && rg.has_partial_set {
+            fp.rules.push(fast_rule_none())
+            continue
+        }
+        let kind: u8 = if rg.all_bool_complete && rg.has_complete {
+            FR_BOOL_COMPLETE
+        } else if rg.has_complete && !rg.has_partial_set {
+            FR_VALUE_COMPLETE
+        } else if rg.has_partial_set && !rg.has_complete {
+            FR_PARTIAL_SET
+        } else {
+            FR_NONE
+        }
+        if kind == FR_NONE {
+            fp.rules.push(fast_rule_none())
+            continue
+        }
+
+        let clause_start: u64 = fp.clauses.len()
+        let ok: bool = for ci in 0u64..rg.clauses.len() {
+            let cref: RuleClauseRef = rg.clauses[ci]
+            let mi: u64 = cref.mod_idx
+            if mi >= prog.index.mod_to_pkg.len() { break false }
+            let pid: u64 = prog.index.mod_to_pkg[mi]
+            let locals: Vec<str> = Vec.with_capacity(3u64)
+            let st_start: u64 = fp.stmts.len()
+
+            match prog.modules[mi].rules[cref.rule_idx] {
+                .Complete { value, body, else_branch, .. } => {
+                    if else_branch.is_some() { break false }
+                    if !compile_fast_stmts(prog, mi, pid, body.view_of(), mut locals, mut fp) {
+                        break false
+                    }
+                    let st_len: u64 = fp.stmts.len() - st_start
+                    match value {
+                        .Some(ve) => {
+                            let .Some(hid) = compile_fast_expr(prog, mi, pid, locals.view_of(), ve, mut fp) else {
+                                break false
+                            }
+                            fp.clauses.push(FastClause { stmt_start: st_start, stmt_len: st_len, has_head: true, head_expr: hid })
+                        },
+                        .None => {
+                            fp.clauses.push(FastClause { stmt_start: st_start, stmt_len: st_len, has_head: false, head_expr: 0u64 })
+                        },
+                    }
+                },
+                .PartialSet { key, body, .. } => {
+                    if !compile_fast_stmts(prog, mi, pid, body.view_of(), mut locals, mut fp) {
+                        break false
+                    }
+                    let st_len: u64 = fp.stmts.len() - st_start
+                    let .Some(hid) = compile_fast_expr(prog, mi, pid, locals.view_of(), key, mut fp) else {
+                        break false
+                    }
+                    mark_partial_set_short_circuits(mut fp, st_start, st_len, hid)
+                    fp.clauses.push(FastClause { stmt_start: st_start, stmt_len: st_len, has_head: true, head_expr: hid })
+                },
+                _ => break false,
+            }
+        } else {
+            true
+        }
+
+        let has_def: bool = false
+        let def_eid: u64 = 0u64
+        if ok && rg.has_default {
+            if rg.defaults.len() != 1u64 {
+                ok = false
+            } else {
+                let dref: RuleClauseRef = rg.defaults[0]
+                let mi: u64 = dref.mod_idx
+                let pid: u64 = prog.index.mod_to_pkg[mi]
+                if prog.modules[mi].rules[dref.rule_idx] is .Default { path, value, .. } {
+                    if path.len() == 1u64 {
+                        let empty_l: [str; 0] = []
+                        if compile_fast_expr(prog, mi, pid, empty_l, value, mut fp) is .Some(de) {
+                            has_def = true
+                            def_eid = de
+                        } else {
+                            ok = false
+                        }
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    ok = false
+                }
+            }
+        }
+
+        if ok {
+            let clause_len: u64 = fp.clauses.len() - clause_start
+            fp.rules.push(FastRule {
+                kind: kind,
+                clause_start: clause_start,
+                clause_len: clause_len,
+                has_default: has_def,
+                default_expr: def_eid,
+            })
+        } else {
+            fp.rules.push(fast_rule_none())
+        }
+    }
+    fp
+}
+
+// --- Direct-Opcode Zero-Alloc Fast Runtime ---
+
+@inline
+priv fn fast_ensure_memo(prog: Program, mut st: EvalState, rid: u64) fails { RegoError } {
+    if rid < st.memo_slots.len() {
+        if st.memo_slots[rid] is .Ready(_) { return }
+    }
+    ensure_rule_memoized(prog, mut st, rid)?
+}
+
+/// Ensures any `RuleRef` directly referenced inside `eid` (or its `DataKeyed*` key) is memoized.
+@inline
+priv fn fast_prime_expr(prog: Program, mut st: EvalState, eid: u64) fails { RegoError } {
+    match prog.fast.exprs[eid] {
+        .RuleRef(rid) => fast_ensure_memo(prog, mut st, rid)?,
+        .DataKeyed0 { key_expr, .. } => {
+            if prog.fast.exprs[key_expr] is .RuleRef(rid) {
+                fast_ensure_memo(prog, mut st, rid)?
+            }
+        },
+        .DataKeyed1 { key_expr, .. } => {
+            if prog.fast.exprs[key_expr] is .RuleRef(rid) {
+                fast_ensure_memo(prog, mut st, rid)?
+            }
+        },
+        .DataKeyed { key_expr, .. } => {
+            if prog.fast.exprs[key_expr] is .RuleRef(rid) {
+                fast_ensure_memo(prog, mut st, rid)?
+            }
+        },
+        _ => {},
+    }
+}
+
+@inline
+priv fn fast_local_view(
+    slot: u8,
+    s0: u8, v0: Value,
+    s1: u8, v1: Value,
+    s2: u8, v2: Value,
+) -> Option<view Value> from { v0, v1, v2 } {
+    if slot == s0 { return .Some(v0) }
+    if slot == s1 { return .Some(v1) }
+    if slot == s2 { return .Some(v2) }
+    .None
+}
+
+priv fn walk_static_str_path(start: Value, segs: [str]) -> Option<view Value> from { start } {
+    let cur: view Value = start
+    for i in 0u64..segs.len {
+        let .Some(nxt) = cur.object_get_str_view(segs[i]) else { return .None }
+        cur = nxt
+    }
+    .Some(cur)
+}
+
+/// Zero-clone read-only view resolution for any pure-view `FastExpr`.
+/// Returns `.Some(v)` (defined hit or `prog.undef_val` for definite undefined), or `.None` if owned eval is required.
+priv fn fast_resolve_view(
+    prog: Program,
+    st: EvalState,
+    eid: u64,
+    s0: u8, v0: Value,
+    s1: u8, v1: Value,
+    s2: u8, v2: Value,
+) -> Option<view Value> from { prog, st, v0, v1, v2 } {
+    match prog.fast.exprs[eid] {
+        .LitVal(v) => .Some(v),
+        .Local(slot) => {
+            if fast_local_view(slot, s0, v0, s1, v1, s2, v2) is .Some(lv) {
+                .Some(lv)
+            } else {
+                .Some(prog.undef_val)
+            }
+        },
+        .LocalDot { slot, field } => {
+            let .Some(lv) = fast_local_view(slot, s0, v0, s1, v1, s2, v2) else { return .Some(prog.undef_val) }
+            if lv.object_get_str_view(field) is .Some(fv) {
+                .Some(fv)
+            } else {
+                .Some(prog.undef_val)
+            }
+        },
+        .RuleRef(rid) => {
+            if rid < st.memo_slots.len() {
+                match st.memo_slots[rid] {
+                    .Ready(v) => return .Some(v),
+                    _ => return .None,
+                }
+            }
+            .None
+        },
+        .Input1(k0) => {
+            if prog.input.object_get_str_view(k0) is .Some(v) { .Some(v) } else { .Some(prog.undef_val) }
+        },
+        .Input2 { s0: k0, s1: k1 } => {
+            let .Some(v1_node) = prog.input.object_get_str_view(k0) else { return .Some(prog.undef_val) }
+            if v1_node.object_get_str_view(k1) is .Some(v) { .Some(v) } else { .Some(prog.undef_val) }
+        },
+        .InputPath(segs) => {
+            if prog.input.is_undefined() { return .Some(prog.undef_val) }
+            if walk_static_str_path(prog.input, segs.view_of()) is .Some(v) {
+                .Some(v)
+            } else {
+                .Some(prog.undef_val)
+            }
+        },
+        .InputRoot => if prog.input.is_defined() { .Some(prog.input) } else { .Some(prog.undef_val) },
+        .Data1(k0) => {
+            if prog.base_data.object_get_str_view(k0) is .Some(v) { .Some(v) } else { .Some(prog.undef_val) }
+        },
+        .DataPath(segs) => {
+            if walk_static_str_path(prog.base_data, segs.view_of()) is .Some(v) {
+                .Some(v)
+            } else {
+                .Some(prog.undef_val)
+            }
+        },
+        .DataKeyed0 { top, key_expr } => {
+            let .Some(top_v) = prog.base_data.object_get_str_view(top) else { return .Some(prog.undef_val) }
+            let .Some(kv) = fast_resolve_view(prog, st, key_expr, s0, v0, s1, v1, s2, v2) else { return .None }
+            if kv.is_undefined() { return .Some(prog.undef_val) }
+            let .Some(idx) = top_v.object_find_idx(kv) else { return .Some(prog.undef_val) }
+            if top_v.object_val_at_view(idx) is .Some(v) { .Some(v) } else { .Some(prog.undef_val) }
+        },
+        .DataKeyed1 { top, key_expr, field } => {
+            let .Some(top_v) = prog.base_data.object_get_str_view(top) else { return .Some(prog.undef_val) }
+            let .Some(kv) = fast_resolve_view(prog, st, key_expr, s0, v0, s1, v1, s2, v2) else { return .None }
+            if kv.is_undefined() { return .Some(prog.undef_val) }
+            let .Some(idx) = top_v.object_find_idx(kv) else { return .Some(prog.undef_val) }
+            let .Some(mid) = top_v.object_val_at_view(idx) else { return .Some(prog.undef_val) }
+            if mid.object_get_str_view(field) is .Some(v) { .Some(v) } else { .Some(prog.undef_val) }
+        },
+        .DataKeyed { top, key_expr, tail } => {
+            let .Some(top_v) = prog.base_data.object_get_str_view(top) else { return .Some(prog.undef_val) }
+            let .Some(kv) = fast_resolve_view(prog, st, key_expr, s0, v0, s1, v1, s2, v2) else { return .None }
+            if kv.is_undefined() { return .Some(prog.undef_val) }
+            let .Some(idx) = top_v.object_find_idx(kv) else { return .Some(prog.undef_val) }
+            let .Some(mid) = top_v.object_val_at_view(idx) else { return .Some(prog.undef_val) }
+            if walk_static_str_path(mid, tail.view_of()) is .Some(v) {
+                .Some(v)
+            } else {
+                .Some(prog.undef_val)
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Resolves a `FastExpr` into a copyable `ProgPath` (borrows NOTHING on return — zero `LenderKilled`!).
+/// Returns `.Some(ProgPath)` (with `root == 0` for definite undefined) or `.None` if not in `prog`.
+priv fn fast_resolve_prog_path(
+    prog: Program,
+    st: EvalState,
+    eid: u64,
+    s0: u8, v0: Value,
+    s1: u8, v1: Value,
+    s2: u8, v2: Value,
+) -> Option<ProgPath> {
+    match prog.fast.exprs[eid] {
+        .InputRoot => {
+            if prog.input.is_defined() { .Some(prog_path_with_root(1u8)) } else { .Some(prog_path_undef()) }
+        },
+        .Input1(k0) => {
+            let .Some(i0) = prog.input.object_find_str_idx(k0) else { return .Some(prog_path_undef()) }
+            let pp: ProgPath = prog_path_with_root(1u8)
+            let _ = prog_path_push(mut pp, 0u8, i0)
+            .Some(pp)
+        },
+        .Input2 { s0: k0, s1: k1 } => {
+            let .Some(i0) = prog.input.object_find_str_idx(k0) else { return .Some(prog_path_undef()) }
+            let .Some(n0) = prog.input.object_val_at_view(i0) else { return .Some(prog_path_undef()) }
+            let .Some(i1) = n0.object_find_str_idx(k1) else { return .Some(prog_path_undef()) }
+            let pp: ProgPath = prog_path_with_root(1u8)
+            let _ = prog_path_push(mut pp, 0u8, i0)
+            let _ = prog_path_push(mut pp, 0u8, i1)
+            .Some(pp)
+        },
+        .InputPath(segs) => {
+            if prog.input.is_undefined() { return .Some(prog_path_undef()) }
+            if segs.len() > 6u64 { return .None }
+            let pp: ProgPath = prog_path_with_root(1u8)
+            let cur: view Value = prog.input
+            for i in 0u64..segs.len() {
+                let .Some(idx) = cur.object_find_str_idx(segs[i]) else { return .Some(prog_path_undef()) }
+                let _ = prog_path_push(mut pp, 0u8, idx)
+                let .Some(nxt) = cur.object_val_at_view(idx) else { return .Some(prog_path_undef()) }
+                cur = nxt
+            }
+            .Some(pp)
+        },
+        .Data1(k0) => {
+            let .Some(i0) = prog.base_data.object_find_str_idx(k0) else { return .Some(prog_path_undef()) }
+            let pp: ProgPath = prog_path_with_root(2u8)
+            let _ = prog_path_push(mut pp, 0u8, i0)
+            .Some(pp)
+        },
+        .DataPath(segs) => {
+            if segs.len() > 6u64 { return .None }
+            let pp: ProgPath = prog_path_with_root(2u8)
+            let cur: view Value = prog.base_data
+            for i in 0u64..segs.len() {
+                let .Some(idx) = cur.object_find_str_idx(segs[i]) else { return .Some(prog_path_undef()) }
+                let _ = prog_path_push(mut pp, 0u8, idx)
+                let .Some(nxt) = cur.object_val_at_view(idx) else { return .Some(prog_path_undef()) }
+                cur = nxt
+            }
+            .Some(pp)
+        },
+        .DataKeyed0 { top, key_expr } => {
+            let .Some(idx0) = prog.base_data.object_find_str_idx(top) else { return .Some(prog_path_undef()) }
+            let .Some(top_v) = prog.base_data.object_val_at_view(idx0) else { return .Some(prog_path_undef()) }
+            let .Some(kv) = fast_resolve_view(prog, st, key_expr, s0, v0, s1, v1, s2, v2) else { return .None }
+            if kv.is_undefined() { return .Some(prog_path_undef()) }
+            let .Some(idx1) = top_v.object_find_idx(kv) else { return .Some(prog_path_undef()) }
+            let pp: ProgPath = prog_path_with_root(2u8)
+            let _ = prog_path_push(mut pp, 0u8, idx0)
+            let _ = prog_path_push(mut pp, 0u8, idx1)
+            .Some(pp)
+        },
+        .DataKeyed1 { top, key_expr, field } => {
+            let .Some(idx0) = prog.base_data.object_find_str_idx(top) else { return .Some(prog_path_undef()) }
+            let .Some(top_v) = prog.base_data.object_val_at_view(idx0) else { return .Some(prog_path_undef()) }
+            let .Some(kv) = fast_resolve_view(prog, st, key_expr, s0, v0, s1, v1, s2, v2) else { return .None }
+            if kv.is_undefined() { return .Some(prog_path_undef()) }
+            let .Some(idx1) = top_v.object_find_idx(kv) else { return .Some(prog_path_undef()) }
+            let .Some(mid) = top_v.object_val_at_view(idx1) else { return .Some(prog_path_undef()) }
+            let .Some(idx2) = mid.object_find_str_idx(field) else { return .Some(prog_path_undef()) }
+            let pp: ProgPath = prog_path_with_root(2u8)
+            let _ = prog_path_push(mut pp, 0u8, idx0)
+            let _ = prog_path_push(mut pp, 0u8, idx1)
+            let _ = prog_path_push(mut pp, 0u8, idx2)
+            .Some(pp)
+        },
+        .DataKeyed { top, key_expr, tail } => {
+            if tail.len() + 2u64 > 6u64 { return .None }
+            let .Some(idx0) = prog.base_data.object_find_str_idx(top) else { return .Some(prog_path_undef()) }
+            let .Some(top_v) = prog.base_data.object_val_at_view(idx0) else { return .Some(prog_path_undef()) }
+            let .Some(kv) = fast_resolve_view(prog, st, key_expr, s0, v0, s1, v1, s2, v2) else { return .None }
+            if kv.is_undefined() { return .Some(prog_path_undef()) }
+            let .Some(idx1) = top_v.object_find_idx(kv) else { return .Some(prog_path_undef()) }
+            let .Some(cur_start) = top_v.object_val_at_view(idx1) else { return .Some(prog_path_undef()) }
+            let pp: ProgPath = prog_path_with_root(2u8)
+            let _ = prog_path_push(mut pp, 0u8, idx0)
+            let _ = prog_path_push(mut pp, 0u8, idx1)
+            let cur: view Value = cur_start
+            for i in 0u64..tail.len() {
+                let .Some(idx) = cur.object_find_str_idx(tail[i]) else { return .Some(prog_path_undef()) }
+                let _ = prog_path_push(mut pp, 0u8, idx)
+                let .Some(nxt) = cur.object_val_at_view(idx) else { return .Some(prog_path_undef()) }
+                cur = nxt
+            }
+            .Some(pp)
+        },
+        _ => .None,
+    }
+}
+
+priv fn eval_fast_builtin1(op: u8, v: Value) -> Value {
+    if op == B1_COUNT {
+        return match v {
+            .Array(xs) => Value.Int(xs.len().to_i64()),
+            .Set(xs) => Value.Int(xs.len().to_i64()),
+            .Object(es) => Value.Int(es.len().to_i64()),
+            .String(s) => Value.Int(utf8_char_count(s).to_i64()),
+            _ => Value.Undefined,
+        }
+    }
+    if op == B1_LOWER {
+        return match v {
+            .String(s) => Value.String(str_to_lower(s)),
+            _ => Value.Undefined,
+        }
+    }
+    if op == B1_UPPER {
+        return match v {
+            .String(s) => Value.String(str_to_upper(s)),
+            _ => Value.Undefined,
+        }
+    }
+    if op == B1_IS_STRING { return Value.Bool(v is .String(_)) }
+    if op == B1_IS_NUMBER { return Value.Bool(v is .Int(_) || v is .Float(_)) }
+    if op == B1_IS_BOOLEAN { return Value.Bool(v is .Bool(_)) }
+    if op == B1_IS_ARRAY { return Value.Bool(v is .Array(_)) }
+    if op == B1_IS_SET { return Value.Bool(v is .Set(_)) }
+    if op == B1_IS_OBJECT { return Value.Bool(v is .Object(_)) }
+    if op == B1_IS_NULL { return Value.Bool(v is .Null) }
+    if op == B1_TYPE_NAME { return Value.String(v.type_name()) }
+    Value.Undefined
+}
+
+@inline
+priv fn eval_fast_builtin2_bool(op: u8, a0: Value, a1: Value) -> bool {
+    match (a0, a1) {
+        (.String(s0), .String(s1)) => {
+            if op == B2_STARTSWITH { s0.starts_with(s1) }
+            else if op == B2_CONTAINS { s0.contains(s1) }
+            else { s0.ends_with(s1) }
+        },
+        _ => false,
+    }
+}
+
+@inline
+priv fn eval_fast_builtin2_val(op: u8, a0: Value, a1: Value) -> Value {
+    match (a0, a1) {
+        (.String(s0), .String(s1)) => {
+            let b: bool = if op == B2_STARTSWITH { s0.starts_with(s1) }
+            else if op == B2_CONTAINS { s0.contains(s1) }
+            else { s0.ends_with(s1) }
+            Value.Bool(b)
+        },
+        _ => Value.Undefined,
+    }
+}
+
+@inline
+priv fn fast_count_of_val(v: Value) -> Option<i64> {
+    match v {
+        .Array(xs) => .Some(xs.len().to_i64()),
+        .Set(xs) => .Some(xs.len().to_i64()),
+        .Object(es) => .Some(es.len().to_i64()),
+        .String(s) => .Some(utf8_char_count(s).to_i64()),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn cmp_i64_op(op: BinOp, a: i64, b: i64) -> bool {
+    match op {
+        .Eq => a == b,
+        .Neq => a != b,
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+        _ => false,
+    }
+}
+
+@inline
+priv fn eval_bin_guard_views(op: BinOp, lv: Value, rv: Value) -> bool {
+    match op {
+        .Eq => value_eq(lv, rv),
+        .Neq => !value_eq(lv, rv),
+        .Lt => value_cmp(lv, rv) is .Less,
+        .Le => !(value_cmp(lv, rv) is .Greater),
+        .Gt => value_cmp(lv, rv) is .Greater,
+        .Ge => !(value_cmp(lv, rv) is .Less),
+        _ => eval_binary_op(op, lv, rv).is_truthy(),
+    }
+}
+
+/// Evaluates a `FastExpr` directly to a boolean guard result without boxing `Value.Bool`.
+priv fn fast_eval_guard(
+    prog: Program,
+    mut st: EvalState,
+    eid: u64,
+    s0: u8, v0: Value,
+    s1: u8, v1: Value,
+    s2: u8, v2: Value,
+) -> bool fails { RegoError } {
+    match prog.fast.exprs[eid] {
+        .RuleRef(rid) => {
+            fast_ensure_memo(prog, mut st, rid)?
+            if rid < st.memo_slots.len() {
+                return match st.memo_slots[rid] {
+                    .Ready(v) => v.is_truthy(),
+                    _ => false,
+                }
+            }
+            false
+        },
+        .Not(inner) => {
+            !fast_eval_guard(prog, mut st, inner, s0, v0, s1, v1, s2, v2)?
+        },
+        .Binary { op, left, right } => {
+            // Ultra-fast specialization: `count(x) OP <int_lit>` (zero Value.Int boxing!)
+            if prog.fast.exprs[left] is .Builtin1 { op: b1op, arg } {
+                if b1op == B1_COUNT {
+                    if prog.fast.exprs[right] is .LitVal(.Int(rhs_i)) {
+                        if op is .Eq | .Neq | .Lt | .Le | .Gt | .Ge {
+                            fast_prime_expr(prog, mut st, arg)?
+                            let fast_cnt: i64 = {
+                                if fast_resolve_view(prog, st, arg, s0, v0, s1, v1, s2, v2) is .Some(av) {
+                                    if av.is_undefined() { -2i64 } else { fast_count_of_val(av) ?? -2i64 }
+                                } else {
+                                    -1i64
+                                }
+                            }
+                            if fast_cnt >= 0i64 {
+                                return cmp_i64_op(op, fast_cnt, rhs_i)
+                            }
+                            if fast_cnt == -2i64 {
+                                return false
+                            }
+                            let .Some(av) = fast_eval_owned(prog, mut st, arg, s0, v0, s1, v1, s2, v2)? else { return false }
+                            let .Some(c) = fast_count_of_val(av) else { return false }
+                            return cmp_i64_op(op, c, rhs_i)
+                        }
+                    }
+                }
+            }
+            fast_prime_expr(prog, mut st, left)?
+            fast_prime_expr(prog, mut st, right)?
+            let mode: u8 = {
+                let lv_opt: Option<view Value> = fast_resolve_view(prog, st, left, s0, v0, s1, v1, s2, v2)
+                let rv_opt: Option<view Value> = fast_resolve_view(prog, st, right, s0, v0, s1, v1, s2, v2)
+                match (lv_opt, rv_opt) {
+                    (.Some(lv), .Some(rv)) => {
+                        if lv.is_undefined() || rv.is_undefined() { return false }
+                        return eval_bin_guard_views(op, lv, rv)
+                    },
+                    (.Some(lv), .None) => if lv.is_undefined() { return false } else { 1u8 },
+                    (.None, .Some(rv)) => if rv.is_undefined() { return false } else { 2u8 },
+                    (.None, .None) => 0u8,
+                }
+            }
+            if mode == 1u8 {
+                let .Some(rv) = fast_eval_owned(prog, mut st, right, s0, v0, s1, v1, s2, v2)? else { return false }
+                if fast_resolve_view(prog, st, left, s0, v0, s1, v1, s2, v2) is .Some(lv) {
+                    if lv.is_undefined() { return false }
+                    return eval_bin_guard_views(op, lv, rv)
+                }
+                return false
+            }
+            if mode == 2u8 {
+                let .Some(lv) = fast_eval_owned(prog, mut st, left, s0, v0, s1, v1, s2, v2)? else { return false }
+                if fast_resolve_view(prog, st, right, s0, v0, s1, v1, s2, v2) is .Some(rv) {
+                    if rv.is_undefined() { return false }
+                    return eval_bin_guard_views(op, lv, rv)
+                }
+                return false
+            }
+            let .Some(lv) = fast_eval_owned(prog, mut st, left, s0, v0, s1, v1, s2, v2)? else { return false }
+            let .Some(rv) = fast_eval_owned(prog, mut st, right, s0, v0, s1, v1, s2, v2)? else { return false }
+            eval_bin_guard_views(op, lv, rv)
+        },
+        .Builtin2 { op, arg0, arg1 } => {
+            fast_prime_expr(prog, mut st, arg0)?
+            fast_prime_expr(prog, mut st, arg1)?
+            let mode: u8 = {
+                let a0_opt: Option<view Value> = fast_resolve_view(prog, st, arg0, s0, v0, s1, v1, s2, v2)
+                let a1_opt: Option<view Value> = fast_resolve_view(prog, st, arg1, s0, v0, s1, v1, s2, v2)
+                match (a0_opt, a1_opt) {
+                    (.Some(a0), .Some(a1)) => {
+                        if a0.is_undefined() || a1.is_undefined() { return false }
+                        return eval_fast_builtin2_bool(op, a0, a1)
+                    },
+                    (.Some(a0), .None) => if a0.is_undefined() { return false } else { 1u8 },
+                    (.None, .Some(a1)) => if a1.is_undefined() { return false } else { 2u8 },
+                    (.None, .None) => 0u8,
+                }
+            }
+            if mode == 1u8 {
+                let .Some(a1) = fast_eval_owned(prog, mut st, arg1, s0, v0, s1, v1, s2, v2)? else { return false }
+                if fast_resolve_view(prog, st, arg0, s0, v0, s1, v1, s2, v2) is .Some(a0) {
+                    if a0.is_undefined() { return false }
+                    return eval_fast_builtin2_bool(op, a0, a1)
+                }
+                return false
+            }
+            if mode == 2u8 {
+                let .Some(a0) = fast_eval_owned(prog, mut st, arg0, s0, v0, s1, v1, s2, v2)? else { return false }
+                if fast_resolve_view(prog, st, arg1, s0, v0, s1, v1, s2, v2) is .Some(a1) {
+                    if a1.is_undefined() { return false }
+                    return eval_fast_builtin2_bool(op, a0, a1)
+                }
+                return false
+            }
+            let .Some(a0) = fast_eval_owned(prog, mut st, arg0, s0, v0, s1, v1, s2, v2)? else { return false }
+            let .Some(a1) = fast_eval_owned(prog, mut st, arg1, s0, v0, s1, v1, s2, v2)? else { return false }
+            eval_fast_builtin2_bool(op, a0, a1)
+        },
+        .InLitStrs { val, items } => {
+            fast_prime_expr(prog, mut st, val)?
+            let view_res: u8 = {
+                if fast_resolve_view(prog, st, val, s0, v0, s1, v1, s2, v2) is .Some(vv) {
+                    if vv is .String(vs) {
+                        let matched: bool = for i in 0u64..items.len() {
+                            if vs == items[i] { break true }
+                        } else {
+                            false
+                        }
+                        if matched { 1u8 } else { 2u8 }
+                    } else {
+                        2u8
+                    }
+                } else {
+                    0u8
+                }
+            }
+            if view_res == 1u8 { return true }
+            if view_res == 2u8 { return false }
+            let .Some(vv) = fast_eval_owned(prog, mut st, val, s0, v0, s1, v1, s2, v2)? else { return false }
+            if vv is .String(vs) {
+                for i in 0u64..items.len() {
+                    if vs == items[i] { return true }
+                }
+            }
+            false
+        },
+        .InColl { val, coll } => {
+            fast_prime_expr(prog, mut st, val)?
+            fast_prime_expr(prog, mut st, coll)?
+            let mode: u8 = {
+                let vv_opt: Option<view Value> = fast_resolve_view(prog, st, val, s0, v0, s1, v1, s2, v2)
+                let cv_opt: Option<view Value> = fast_resolve_view(prog, st, coll, s0, v0, s1, v1, s2, v2)
+                match (vv_opt, cv_opt) {
+                    (.Some(vv), .Some(cv)) => {
+                        if vv.is_undefined() || cv.is_undefined() { return false }
+                        return check_v_in_coll(vv, cv)
+                    },
+                    (.Some(vv), .None) => if vv.is_undefined() { return false } else { 1u8 },
+                    (.None, .Some(cv)) => if cv.is_undefined() { return false } else { 2u8 },
+                    (.None, .None) => 0u8,
+                }
+            }
+            if mode == 1u8 {
+                let .Some(cv) = fast_eval_owned(prog, mut st, coll, s0, v0, s1, v1, s2, v2)? else { return false }
+                if fast_resolve_view(prog, st, val, s0, v0, s1, v1, s2, v2) is .Some(vv) {
+                    if vv.is_undefined() { return false }
+                    return check_v_in_coll(vv, cv)
+                }
+                return false
+            }
+            if mode == 2u8 {
+                let .Some(vv) = fast_eval_owned(prog, mut st, val, s0, v0, s1, v1, s2, v2)? else { return false }
+                if fast_resolve_view(prog, st, coll, s0, v0, s1, v1, s2, v2) is .Some(cv) {
+                    if cv.is_undefined() { return false }
+                    return check_v_in_coll(vv, cv)
+                }
+                return false
+            }
+            let .Some(cv) = fast_eval_owned(prog, mut st, coll, s0, v0, s1, v1, s2, v2)? else { return false }
+            let .Some(vv) = fast_eval_owned(prog, mut st, val, s0, v0, s1, v1, s2, v2)? else { return false }
+            check_v_in_coll(vv, cv)
+        },
+        _ => {
+            fast_prime_expr(prog, mut st, eid)?
+            let view_res: u8 = {
+                if fast_resolve_view(prog, st, eid, s0, v0, s1, v1, s2, v2) is .Some(v) {
+                    if v.is_truthy() { 1u8 } else { 2u8 }
+                } else {
+                    0u8
+                }
+            }
+            if view_res == 1u8 { return true }
+            if view_res == 2u8 { return false }
+            let .Some(v) = fast_eval_owned(prog, mut st, eid, s0, v0, s1, v1, s2, v2)? else { return false }
+            v.is_truthy()
+        },
+    }
+}
+
+/// Evaluates a `FastExpr` to an owned `Option<Value>`.
+priv fn fast_eval_owned(
+    prog: Program,
+    mut st: EvalState,
+    eid: u64,
+    s0: u8, v0: Value,
+    s1: u8, v1: Value,
+    s2: u8, v2: Value,
+) -> Option<Value> fails { RegoError } {
+    fast_prime_expr(prog, mut st, eid)?
+    let view_owned: Option<Value> = {
+        if fast_resolve_view(prog, st, eid, s0, v0, s1, v1, s2, v2) is .Some(v) {
+            return if v.is_defined() { .Some(v.to_owned()) } else { .None }
+        }
+        .None
+    }
+    let _ = view_owned
+    match prog.fast.exprs[eid] {
+        .Builtin1 { op, arg } => {
+            fast_prime_expr(prog, mut st, arg)?
+            let fast_res: Option<Value> = {
+                if fast_resolve_view(prog, st, arg, s0, v0, s1, v1, s2, v2) is .Some(av) {
+                    if av.is_undefined() { return .None }
+                    let rv: Value = eval_fast_builtin1(op, av)
+                    return if rv.is_defined() { .Some(move rv) } else { .None }
+                }
+                .None
+            }
+            let _ = fast_res
+            let .Some(av) = fast_eval_owned(prog, mut st, arg, s0, v0, s1, v1, s2, v2)? else { return .None }
+            let rv: Value = eval_fast_builtin1(op, av)
+            if rv.is_defined() { .Some(move rv) } else { .None }
+        },
+        .Builtin2 { op, arg0, arg1 } => {
+            fast_prime_expr(prog, mut st, arg0)?
+            fast_prime_expr(prog, mut st, arg1)?
+            let mode: u8 = {
+                let a0_opt: Option<view Value> = fast_resolve_view(prog, st, arg0, s0, v0, s1, v1, s2, v2)
+                let a1_opt: Option<view Value> = fast_resolve_view(prog, st, arg1, s0, v0, s1, v1, s2, v2)
+                match (a0_opt, a1_opt) {
+                    (.Some(a0), .Some(a1)) => {
+                        if a0.is_undefined() || a1.is_undefined() { return .None }
+                        let rv: Value = eval_fast_builtin2_val(op, a0, a1)
+                        return if rv.is_defined() { .Some(move rv) } else { .None }
+                    },
+                    (.Some(a0), .None) => if a0.is_undefined() { return .None } else { 1u8 },
+                    (.None, .Some(a1)) => if a1.is_undefined() { return .None } else { 2u8 },
+                    (.None, .None) => 0u8,
+                }
+            }
+            if mode == 1u8 {
+                let .Some(a1) = fast_eval_owned(prog, mut st, arg1, s0, v0, s1, v1, s2, v2)? else { return .None }
+                if fast_resolve_view(prog, st, arg0, s0, v0, s1, v1, s2, v2) is .Some(a0) {
+                    if a0.is_undefined() { return .None }
+                    let rv: Value = eval_fast_builtin2_val(op, a0, a1)
+                    return if rv.is_defined() { .Some(move rv) } else { .None }
+                }
+                return .None
+            }
+            if mode == 2u8 {
+                let .Some(a0) = fast_eval_owned(prog, mut st, arg0, s0, v0, s1, v1, s2, v2)? else { return .None }
+                if fast_resolve_view(prog, st, arg1, s0, v0, s1, v1, s2, v2) is .Some(a1) {
+                    if a1.is_undefined() { return .None }
+                    let rv: Value = eval_fast_builtin2_val(op, a0, a1)
+                    return if rv.is_defined() { .Some(move rv) } else { .None }
+                }
+                return .None
+            }
+            let .Some(a0) = fast_eval_owned(prog, mut st, arg0, s0, v0, s1, v1, s2, v2)? else { return .None }
+            let .Some(a1) = fast_eval_owned(prog, mut st, arg1, s0, v0, s1, v1, s2, v2)? else { return .None }
+            let rv: Value = eval_fast_builtin2_val(op, a0, a1)
+            if rv.is_defined() { .Some(move rv) } else { .None }
+        },
+        .Binary { op, left, right } => {
+            fast_prime_expr(prog, mut st, left)?
+            fast_prime_expr(prog, mut st, right)?
+            let mode: u8 = {
+                let lv_opt: Option<view Value> = fast_resolve_view(prog, st, left, s0, v0, s1, v1, s2, v2)
+                let rv_opt: Option<view Value> = fast_resolve_view(prog, st, right, s0, v0, s1, v1, s2, v2)
+                match (lv_opt, rv_opt) {
+                    (.Some(lv), .Some(rv)) => {
+                        if lv.is_undefined() || rv.is_undefined() { return .None }
+                        let res: Value = eval_binary_op(op, lv, rv)
+                        return if res.is_defined() { .Some(move res) } else { .None }
+                    },
+                    (.Some(lv), .None) => if lv.is_undefined() { return .None } else { 1u8 },
+                    (.None, .Some(rv)) => if rv.is_undefined() { return .None } else { 2u8 },
+                    (.None, .None) => 0u8,
+                }
+            }
+            if mode == 1u8 {
+                let .Some(rv) = fast_eval_owned(prog, mut st, right, s0, v0, s1, v1, s2, v2)? else { return .None }
+                if fast_resolve_view(prog, st, left, s0, v0, s1, v1, s2, v2) is .Some(lv) {
+                    if lv.is_undefined() { return .None }
+                    let res: Value = eval_binary_op(op, lv, rv)
+                    return if res.is_defined() { .Some(move res) } else { .None }
+                }
+                return .None
+            }
+            if mode == 2u8 {
+                let .Some(lv) = fast_eval_owned(prog, mut st, left, s0, v0, s1, v1, s2, v2)? else { return .None }
+                if fast_resolve_view(prog, st, right, s0, v0, s1, v1, s2, v2) is .Some(rv) {
+                    if rv.is_undefined() { return .None }
+                    let res: Value = eval_binary_op(op, lv, rv)
+                    return if res.is_defined() { .Some(move res) } else { .None }
+                }
+                return .None
+            }
+            let .Some(lv) = fast_eval_owned(prog, mut st, left, s0, v0, s1, v1, s2, v2)? else { return .None }
+            let .Some(rv) = fast_eval_owned(prog, mut st, right, s0, v0, s1, v1, s2, v2)? else { return .None }
+            let res: Value = eval_binary_op(op, lv, rv)
+            if res.is_defined() { .Some(move res) } else { .None }
+        },
+        .Not(inner) => {
+            if !fast_eval_guard(prog, mut st, inner, s0, v0, s1, v1, s2, v2)? {
+                .Some(Value.Bool(true))
+            } else {
+                .None
+            }
+        },
+        .InLitStrs { .. } | .InColl { .. } => {
+            .Some(Value.Bool(fast_eval_guard(prog, mut st, eid, s0, v0, s1, v1, s2, v2)?))
+        },
+        .ArrayComp { term, stmt_start, stmt_len } => {
+            let sink: FastSink = FastSink.new()
+            fast_run_stmts(
+                prog, mut st, stmt_start, stmt_start + stmt_len,
+                s0, v0, s1, v1, s2, v2,
+                DFS_COLLECT_TERMS, true, term, 0u64, mut sink,
+            )?
+            .Some(Value.Array(move sink.items))
+        },
+        .SetComp { term, stmt_start, stmt_len } => {
+            let sink: FastSink = FastSink.new()
+            fast_run_stmts(
+                prog, mut st, stmt_start, stmt_start + stmt_len,
+                s0, v0, s1, v1, s2, v2,
+                DFS_COLLECT_TERMS, true, term, 0u64, mut sink,
+            )?
+            .Some(Value.make_set(move sink.items))
+        },
+        .DataKeyed0 { top, key_expr } => {
+            let .Some(kv) = fast_eval_owned(prog, mut st, key_expr, s0, v0, s1, v1, s2, v2)? else { return .None }
+            let .Some(top_v) = prog.base_data.object_get_str_view(top) else { return .None }
+            let .Some(idx) = top_v.object_find_idx(kv) else { return .None }
+            let .Some(mid) = top_v.object_val_at_view(idx) else { return .None }
+            .Some(mid.to_owned())
+        },
+        .DataKeyed1 { top, key_expr, field } => {
+            let .Some(kv) = fast_eval_owned(prog, mut st, key_expr, s0, v0, s1, v1, s2, v2)? else { return .None }
+            let .Some(top_v) = prog.base_data.object_get_str_view(top) else { return .None }
+            let .Some(idx) = top_v.object_find_idx(kv) else { return .None }
+            let .Some(mid) = top_v.object_val_at_view(idx) else { return .None }
+            if mid.object_get_str_view(field) is .Some(leaf) { .Some(leaf.to_owned()) } else { .None }
+        },
+        .DataKeyed { top, key_expr, tail } => {
+            let .Some(kv) = fast_eval_owned(prog, mut st, key_expr, s0, v0, s1, v1, s2, v2)? else { return .None }
+            let .Some(top_v) = prog.base_data.object_get_str_view(top) else { return .None }
+            let .Some(idx) = top_v.object_find_idx(kv) else { return .None }
+            let .Some(mid) = top_v.object_val_at_view(idx) else { return .None }
+            if walk_static_str_path(mid, tail.view_of()) is .Some(leaf) {
+                .Some(leaf.to_owned())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv struct FastSink {
+    priv matched: bool,
+    priv result: Value,
+    priv items: Vec<Value>,
+}
+
+priv fn FastSink.new() -> FastSink {
+    FastSink {
+        matched: false,
+        result: Value.Undefined,
+        items: Vec.new(),
+    }
+}
+
+/// Executes compiled `FastStmt` range `[cur..end)` with zero-alloc stack-borne local slots `(s0,v0), (s1,v1), (s2,v2)`.
+priv fn fast_run_stmts(
+    prog: Program,
+    mut st: EvalState,
+    cur: u64,
+    end: u64,
+    s0: u8, v0: Value,
+    s1: u8, v1: Value,
+    s2: u8, v2: Value,
+    mode: u8,
+    has_head: bool,
+    head_expr: u64,
+    rule_id: u64,
+    mut sink: FastSink,
+) fails { RegoError } {
+    // Tight iterative advance over consecutive `Guard` statements (eliminates recursive stack frames!)
+    let idx: u64 = cur
+    while idx < end {
+        match prog.fast.stmts[idx] {
+            .Guard(eid) => {
+                if !fast_eval_guard(prog, mut st, eid, s0, v0, s1, v1, s2, v2)? {
+                    return
+                }
+                idx += 1u64
+            },
+            .Assign { slot, rhs } => {
+                fast_prime_expr(prog, mut st, rhs)?
+                if fast_resolve_prog_path(prog, st, rhs, s0, v0, s1, v1, s2, v2) is .Some(pp) {
+                    if pp.root == 0u8 { return }
+                    if prog_at_path(prog, pp) is .Some(rv) {
+                        if rv.is_undefined() { return }
+                        if slot == SLOT_NONE {
+                            fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                        } else if s0 == SLOT_NONE {
+                            fast_run_stmts(prog, mut st, idx + 1u64, end, slot, rv, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                        } else if s1 == SLOT_NONE {
+                            fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, slot, rv, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                        } else {
+                            fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, slot, rv, mode, has_head, head_expr, rule_id, mut sink)?
+                        }
+                    }
+                    return
+                }
+                let .Some(rv) = fast_eval_owned(prog, mut st, rhs, s0, v0, s1, v1, s2, v2)? else { return }
+                if slot == SLOT_NONE {
+                    fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                } else if s0 == SLOT_NONE {
+                    fast_run_stmts(prog, mut st, idx + 1u64, end, slot, rv, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                } else if s1 == SLOT_NONE {
+                    fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, slot, rv, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                } else {
+                    fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, slot, rv, mode, has_head, head_expr, rule_id, mut sink)?
+                }
+                return
+            },
+            .SomeIn { slot, coll, break_on_emit } => {
+                // Fast Path 1: `coll` lives in `prog.input` or `prog.base_data` -> ZERO CLONE, ZERO HEAP ALLOC!
+                fast_prime_expr(prog, mut st, coll)?
+                if fast_resolve_prog_path(prog, st, coll, s0, v0, s1, v1, s2, v2) is .Some(pp) {
+                    if pp.root == 0u8 { return }
+                    if prog_at_path(prog, pp) is .Some(coll_v) {
+                        if coll_v.is_undefined() { return }
+                        let which: u8 = if slot == SLOT_NONE { 0u8 } else if s0 == SLOT_NONE { 1u8 } else if s1 == SLOT_NONE { 2u8 } else { 3u8 }
+                        let base_items: u64 = sink.items.len()
+                        match coll_v {
+                            .Array(xs) => {
+                                for i in 0u64..xs.len() {
+                                    if which == 0u8 {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                                    } else if which == 1u8 {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, slot, xs[i], s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                                    } else if which == 2u8 {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, slot, xs[i], s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                                    } else {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, slot, xs[i], mode, has_head, head_expr, rule_id, mut sink)?
+                                    }
+                                    if (mode == DFS_FIRST_TRUE && sink.matched) || (break_on_emit && sink.items.len() > base_items) { return }
+                                }
+                            },
+                            .Set(xs) => {
+                                for i in 0u64..xs.len() {
+                                    if which == 0u8 {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                                    } else if which == 1u8 {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, slot, xs[i], s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                                    } else if which == 2u8 {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, slot, xs[i], s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                                    } else {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, slot, xs[i], mode, has_head, head_expr, rule_id, mut sink)?
+                                    }
+                                    if (mode == DFS_FIRST_TRUE && sink.matched) || (break_on_emit && sink.items.len() > base_items) { return }
+                                }
+                            },
+                            .Object(entries) => {
+                                for i in 0u64..entries.len() {
+                                    if which == 0u8 {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                                    } else if which == 1u8 {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, slot, entries[i].1, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                                    } else if which == 2u8 {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, slot, entries[i].1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                                    } else {
+                                        fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, slot, entries[i].1, mode, has_head, head_expr, rule_id, mut sink)?
+                                    }
+                                    if (mode == DFS_FIRST_TRUE && sink.matched) || (break_on_emit && sink.items.len() > base_items) { return }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    return
+                }
+                // Fast Path 2: `coll` is a `RuleRef(rid)` -> iterate memo slot directly (zero whole-collection clone!)
+                if prog.fast.exprs[coll] is .RuleRef(rid) {
+                    fast_ensure_memo(prog, mut st, rid)?
+                    let clen: u64 = memo_coll_len(st, rid)
+                    let which: u8 = if slot == SLOT_NONE { 0u8 } else if s0 == SLOT_NONE { 1u8 } else if s1 == SLOT_NONE { 2u8 } else { 3u8 }
+                    let base_items: u64 = sink.items.len()
+                    for i in 0u64..clen {
+                        if which == 0u8 {
+                            fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                        } else {
+                            let ev: Value = memo_coll_elem_cloned(st, rid, i)
+                            if which == 1u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, slot, ev, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else if which == 2u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, slot, ev, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, slot, ev, mode, has_head, head_expr, rule_id, mut sink)?
+                            }
+                        }
+                        if (mode == DFS_FIRST_TRUE && sink.matched) || (break_on_emit && sink.items.len() > base_items) { return }
+                    }
+                    return
+                }
+                // Fast Path 3: General owned evaluation of `coll`
+                let .Some(cv) = fast_eval_owned(prog, mut st, coll, s0, v0, s1, v1, s2, v2)? else { return }
+                let which: u8 = if slot == SLOT_NONE { 0u8 } else if s0 == SLOT_NONE { 1u8 } else if s1 == SLOT_NONE { 2u8 } else { 3u8 }
+                let base_items: u64 = sink.items.len()
+                match move cv {
+                    .Array(xs) => {
+                        for elem in move xs {
+                            if which == 0u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else if which == 1u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, slot, elem, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else if which == 2u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, slot, elem, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, slot, elem, mode, has_head, head_expr, rule_id, mut sink)?
+                            }
+                            if (mode == DFS_FIRST_TRUE && sink.matched) || (break_on_emit && sink.items.len() > base_items) { return }
+                        }
+                    },
+                    .Set(xs) => {
+                        for elem in move xs {
+                            if which == 0u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else if which == 1u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, slot, elem, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else if which == 2u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, slot, elem, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, slot, elem, mode, has_head, head_expr, rule_id, mut sink)?
+                            }
+                            if (mode == DFS_FIRST_TRUE && sink.matched) || (break_on_emit && sink.items.len() > base_items) { return }
+                        }
+                    },
+                    .Object(entries) => {
+                        for pair in move entries {
+                            let elem: Value = pair.1
+                            if which == 0u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else if which == 1u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, slot, elem, s1, v1, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else if which == 2u8 {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, slot, elem, s2, v2, mode, has_head, head_expr, rule_id, mut sink)?
+                            } else {
+                                fast_run_stmts(prog, mut st, idx + 1u64, end, s0, v0, s1, v1, slot, elem, mode, has_head, head_expr, rule_id, mut sink)?
+                            }
+                            if (mode == DFS_FIRST_TRUE && sink.matched) || (break_on_emit && sink.items.len() > base_items) { return }
+                        }
+                    },
+                    _ => {},
+                }
+                return
+            },
+        }
+    }
+
+    // Reached end of statement sequence!
+    if mode == DFS_FIRST_TRUE {
+        sink.matched = true
+        return
+    }
+    if mode == DFS_COLLECT_TERMS {
+        if has_head {
+            if fast_eval_owned(prog, mut st, head_expr, s0, v0, s1, v1, s2, v2)? is .Some(v) {
+                sink.items.push(move v)
+            }
+        }
+        return
+    }
+    // DFS_COMPLETE_VAL
+    if has_head {
+        if fast_eval_owned(prog, mut st, head_expr, s0, v0, s1, v1, s2, v2)? is .Some(v) {
+            if sink.result.is_undefined() {
+                sink.result = move v
+            } else if !value_eq(sink.result, v) {
+                fail RegoError.conflict(prog.index.rule_groups[rule_id].full_key)
+            }
+        }
+    } else {
+        if sink.result.is_undefined() {
+            sink.result = Value.Bool(true)
+        } else if !value_eq(sink.result, Value.Bool(true)) {
+            fail RegoError.conflict(prog.index.rule_groups[rule_id].full_key)
+        }
+    }
+}
+
+/// Evaluates a pre-compiled `FastRule` when `st.with_stack` is empty.
+priv fn eval_fast_rule(
+    prog: Program,
+    mut st: EvalState,
+    rule_id: u64,
+    fr: FastRule,
+) -> Value fails { RegoError } {
+    if fr.kind == FR_BOOL_COMPLETE {
+        let sink: FastSink = FastSink.new()
+        let c_end: u64 = fr.clause_start + fr.clause_len
+        for ci in fr.clause_start..c_end {
+            let cl: FastClause = prog.fast.clauses[ci]
+            fast_run_stmts(
+                prog, mut st, cl.stmt_start, cl.stmt_start + cl.stmt_len,
+                SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val,
+                DFS_FIRST_TRUE, false, 0u64, rule_id, mut sink,
+            )?
+            if sink.matched {
+                return Value.Bool(true)
+            }
+        }
+        if fr.has_default {
+            if fast_eval_owned(prog, mut st, fr.default_expr, SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val)? is .Some(dv) {
+                return dv
+            }
+        }
+        return Value.Undefined
+    }
+
+    if fr.kind == FR_PARTIAL_SET {
+        let sink: FastSink = FastSink.new()
+        let c_end: u64 = fr.clause_start + fr.clause_len
+        for ci in fr.clause_start..c_end {
+            let cl: FastClause = prog.fast.clauses[ci]
+            fast_run_stmts(
+                prog, mut st, cl.stmt_start, cl.stmt_start + cl.stmt_len,
+                SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val,
+                DFS_COLLECT_TERMS, cl.has_head, cl.head_expr, rule_id, mut sink,
+            )?
+        }
+        return Value.make_set(move sink.items)
+    }
+
+    // FR_VALUE_COMPLETE
+    let sink: FastSink = FastSink.new()
+    let c_end: u64 = fr.clause_start + fr.clause_len
+    for ci in fr.clause_start..c_end {
+        let cl: FastClause = prog.fast.clauses[ci]
+        if cl.stmt_len == 0u64 {
+            let rv: Value = if cl.has_head {
+                fast_eval_owned(prog, mut st, cl.head_expr, SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val)? ?? Value.Undefined
+            } else {
+                Value.Bool(true)
+            }
+            if rv.is_defined() {
+                if sink.result.is_undefined() {
+                    sink.result = move rv
+                } else if !value_eq(sink.result, rv) {
+                    fail RegoError.conflict(prog.index.rule_groups[rule_id].full_key)
+                }
+            }
+        } else {
+            fast_run_stmts(
+                prog, mut st, cl.stmt_start, cl.stmt_start + cl.stmt_len,
+                SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val,
+                DFS_COMPLETE_VAL, cl.has_head, cl.head_expr, rule_id, mut sink,
+            )?
+        }
+    }
+    if sink.result.is_defined() {
+        return move sink.result
+    }
+    if fr.has_default {
+        if fast_eval_owned(prog, mut st, fr.default_expr, SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val, SLOT_NONE, prog.undef_val)? is .Some(dv) {
+            return dv
+        }
+    }
+    Value.Undefined
+}

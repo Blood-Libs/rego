@@ -71,11 +71,7 @@ pub struct Engine {
 /// Creates a new empty Rego `Engine` with empty `data` (`{}`) and `Undefined` `input`.
 pub fn Engine.new() -> Engine {
     Engine {
-        program: Program {
-            modules: Vec.new(),
-            base_data: Value.empty_object(),
-            input: Value.Undefined,
-        },
+        program: Program.new(),
     }
 }
 
@@ -84,7 +80,7 @@ pub fn Engine.new() -> Engine {
 pub fn Engine.add_policy(mut e: Engine, path: str, rego_src: str) -> str fails { RegoError } {
     let m: Module = parse_module(path, rego_src)?
     let pkg_name: str = join_pkg_path(m.package_path.view_of())
-    e.program.modules.push(move m)
+    e.program.add_module(move m)
     if pkg_name.is_empty() { "data" } else { "data.${pkg_name}" }
 }
 
@@ -138,7 +134,7 @@ pub fn Engine.get_packages(e: Engine) -> Vec<str> {
 /// Evaluates an arbitrary Rego query string against loaded policies, data, and input.
 pub fn Engine.eval_query(e: Engine, query_str: str) -> QueryResults fails { RegoError } {
     let query: Query = parse_query(query_str)?
-    let st: EvalState = EvalState.new()
+    let st: EvalState = EvalState.for_program(e.program)
     let sols: Vec<(Env, Vec<Value>)> = eval_query_ast(e.program, mut st, query)?
     let rows: Vec<QueryResult> = Vec.with_capacity(sols.len())
     for pair in move sols {
@@ -154,7 +150,7 @@ pub fn Engine.eval_query(e: Engine, query_str: str) -> QueryResults fails { Rego
 
 /// Evaluates a specific rule or data path (e.g. `"data.authz.allow"`), returning `Value.Undefined` if undefined.
 pub fn Engine.eval_rule(e: Engine, path: str) -> Value fails { RegoError } {
-    let st: EvalState = EvalState.new()
+    let st: EvalState = EvalState.for_program(e.program)
     eval_rule_path(e.program, mut st, path)?
 }
 
